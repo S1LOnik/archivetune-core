@@ -12,10 +12,10 @@ use realfft::{RealFftPlanner, RealToComplex};
 /// An AutoMix FFT plan and reusable buffers for one stream of real PCM frames.
 pub struct Spectrum {
     plan: Arc<dyn RealToComplex<f32>>,
-    pub(crate) input: Vec<f32>,
+    pub input: Vec<f32>,
     bins: Vec<Complex32>,
     scratch: Vec<Complex32>,
-    pub(crate) magnitudes: Vec<f32>,
+    pub magnitudes: Vec<f32>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,7 +69,7 @@ impl Spectrum {
         Ok(())
     }
 
-    pub(crate) fn transform(&mut self) -> Result<(), SpectrumError> {
+    pub fn transform(&mut self) -> Result<(), SpectrumError> {
         self.plan
             .process_with_scratch(&mut self.input, &mut self.bins, &mut self.scratch)
             .map_err(|_| SpectrumError::TransformFailed)?;

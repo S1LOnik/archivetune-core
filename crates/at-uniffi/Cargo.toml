@@ -5,7 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [lib]
+name = "archivetune_core"
 crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["cli"]
+
+[features]
+cli = ["uniffi/cli"]
 
 [dependencies]
 at-core = { path = "../at-core" }
