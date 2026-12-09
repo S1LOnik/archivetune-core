@@ -10,6 +10,7 @@ pub const OFF_HZ: f32 = 10.0;
 pub const MIN_HZ: f32 = 20.0;
 pub const MAX_HIGH_PASS_HZ: f32 = 7_000.0;
 const SETTLED_HZ: f32 = 400.0;
+const HPF_SETTLED_HZ: f32 = 15.0;
 const GLIDE_FRAMES: usize = 64;
 const GLIDE_ALPHA: f32 = 0.25;
 const DAMPING: f32 = 1.0;
@@ -99,7 +100,15 @@ impl SvfFilterProcessor {
         self.target_low_hz >= OPEN_HZ
             && self.target_high_hz <= OFF_HZ
             && self.current_low_hz >= OPEN_HZ - SETTLED_HZ
-            && self.current_high_hz <= OFF_HZ + SETTLED_HZ
+            && self.current_high_hz <= OFF_HZ + HPF_SETTLED_HZ
+    }
+
+    fn active_bands(&self) -> (bool, bool) {
+        let low_active = self.target_low_hz < OPEN_HZ - SETTLED_HZ
+            || self.current_low_hz < OPEN_HZ - SETTLED_HZ;
+        let high_active = self.target_high_hz > OFF_HZ + HPF_SETTLED_HZ
+            || self.current_high_hz > OFF_HZ + HPF_SETTLED_HZ;
+        (low_active, high_active)
     }
 
     fn update_coefficients(&mut self) {
@@ -149,10 +158,7 @@ impl SvfFilterProcessor {
         if self.is_parked() {
             return false;
         }
-        let low_active =
-            self.target_low_hz < OPEN_HZ - SETTLED_HZ || self.current_low_hz < OPEN_HZ - SETTLED_HZ;
-        let high_active =
-            self.target_high_hz > OFF_HZ + SETTLED_HZ || self.current_high_hz > OFF_HZ + SETTLED_HZ;
+        let (low_active, high_active) = self.active_bands();
         if !low_active && !high_active {
             return false;
         }
@@ -186,10 +192,7 @@ impl SvfFilterProcessor {
         if self.is_parked() {
             return false;
         }
-        let low_active =
-            self.target_low_hz < OPEN_HZ - SETTLED_HZ || self.current_low_hz < OPEN_HZ - SETTLED_HZ;
-        let high_active =
-            self.target_high_hz > OFF_HZ + SETTLED_HZ || self.current_high_hz > OFF_HZ + SETTLED_HZ;
+        let (low_active, high_active) = self.active_bands();
         if !low_active && !high_active {
             return false;
         }
@@ -617,6 +620,25 @@ mod tests {
         assert!(
             tail_rms < 0.02,
             "expected highpass DC rejection, got {tail_rms}"
+        );
+    }
+
+    #[test]
+    fn svf_highpass_220hz_attenuates_low_frequency_sine() {
+        let mut proc = SvfFilterProcessor::new(1, 48_000).unwrap();
+        proc.set_cutoffs(OPEN_HZ, 220.0);
+        assert!(!proc.is_parked());
+        let sample_rate = 48_000.0f32;
+        let freq_hz = 60.0f32;
+        let mut tone: Vec<f32> = (0..8192)
+            .map(|i| 0.5 * (2.0 * PI * freq_hz * (i as f32) / sample_rate).sin())
+            .collect();
+        let input_rms = measure_levels(&tone[4096..]).1;
+        assert!(proc.process_f32_in_place(&mut tone));
+        let tail_rms = measure_levels(&tone[4096..]).1;
+        assert!(
+            tail_rms < input_rms * 0.25,
+            "expected 220 Hz HPF to attenuate 60 Hz sine (input_rms={input_rms}, tail_rms={tail_rms})"
         );
     }
 

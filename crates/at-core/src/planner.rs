@@ -3,9 +3,9 @@
 // GPL-3.0 License | Contributors: see git history
 // Do not remove or alter this notice. - Per GPL-3.0 Section 4 & Section 5
 
-pub const MIN_BEATMATCH_CONFIDENCE: f64 = 0.55;
+pub const MIN_BEATMATCH_CONFIDENCE: f64 = 0.45;
 pub const MIN_FILTER_CONFIDENCE: f64 = 0.20;
-pub const MAX_RATE_ALIGNMENT: f64 = 0.04;
+pub const MAX_RATE_ALIGNMENT: f64 = 0.08;
 pub const MIN_OVERLAP_BEATS: f64 = 4.0;
 pub const MAX_OVERLAP_BEATS: f64 = 16.0;
 pub const MAX_OVERLAP_MS: i64 = 12_000;
@@ -13,6 +13,27 @@ pub const END_GUARD_MS: i64 = 1_500;
 pub const MAX_TRANSITION_LEAD_MS: i64 = 14_000;
 pub const HARD_END_LEAD_MS: i64 = 3_500;
 pub const AUTO_MIX_CURVE_STEP_MS: i64 = 250;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoMixPreferredStyle {
+    Auto,
+    DjBlend,
+    FilterRide,
+    EqualPower,
+    Gapless,
+}
+
+impl AutoMixPreferredStyle {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dj_blend" | "djblend" => Self::DjBlend,
+            "filter_ride" | "filterride" | "dj_filter" | "djfilter" => Self::FilterRide,
+            "equal_power" | "equalpower" => Self::EqualPower,
+            "gapless" => Self::Gapless,
+            _ => Self::Auto,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
@@ -112,18 +133,48 @@ pub fn plan_automix(
     next: Option<&AutoMixAnalysisRaw>,
     current_track_duration_ms: i64,
     next_track_duration_ms: i64,
-    _position_ms: i64,
+    position_ms: i64,
     fallback_fade_ms: i64,
     min_fade_ms: i64,
     gapless_album: bool,
 ) -> AutoMixPlanRaw {
+    plan_automix_with_style(
+        current,
+        next,
+        current_track_duration_ms,
+        next_track_duration_ms,
+        position_ms,
+        fallback_fade_ms,
+        min_fade_ms,
+        gapless_album,
+        "auto",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_automix_with_style(
+    current: Option<&AutoMixAnalysisRaw>,
+    next: Option<&AutoMixAnalysisRaw>,
+    current_track_duration_ms: i64,
+    next_track_duration_ms: i64,
+    _position_ms: i64,
+    fallback_fade_ms: i64,
+    min_fade_ms: i64,
+    gapless_album: bool,
+    preferred_style: &str,
+) -> AutoMixPlanRaw {
+    let style_pref = AutoMixPreferredStyle::parse(preferred_style);
     let current_usable = current.is_some_and(|a| a.is_usable());
     let next_usable = next.is_some_and(|a| a.is_usable());
 
-    if gapless_album {
+    if gapless_album || style_pref == AutoMixPreferredStyle::Gapless {
         return AutoMixPlanRaw {
             blocked: false,
-            reason: "same-album sequence".to_string(),
+            reason: if gapless_album {
+                "same-album sequence".to_string()
+            } else {
+                "gapless preference".to_string()
+            },
             style: AutoMixStyleRaw::Gapless,
             transition_start_ms: current_track_duration_ms,
             transition_end_ms: current_track_duration_ms,
@@ -155,20 +206,53 @@ pub fn plan_automix(
     let outgoing_fade_ms = dynamic_fade_ms(cur, outgoing_anchor, fallback_fade_ms, min_fade_ms);
     let incoming_cue = pick_mix_in_cue(nxt, next_track_duration_ms);
 
+    if style_pref == AutoMixPreferredStyle::EqualPower {
+        return AutoMixPlanRaw {
+            blocked: false,
+            reason: "equal power preference".to_string(),
+            style: AutoMixStyleRaw::EqualPower,
+            transition_start_ms: outgoing_anchor,
+            transition_end_ms: outgoing_anchor + outgoing_fade_ms,
+            fade_ms: outgoing_fade_ms,
+            incoming_cue_ms: incoming_cue,
+            incoming_playback_rate: 1.0,
+            bass_swap: false,
+            bass_swap_fraction: 0.5,
+            filter_sweep: 0.0,
+            vocal_overlap: 0.0,
+            marker_visible: true,
+        };
+    }
+
+    let available_ms = (current_track_duration_ms - outgoing_anchor - END_GUARD_MS).max(0);
+
+    if style_pref == AutoMixPreferredStyle::FilterRide {
+        return plan_filter_ride(
+            cur,
+            nxt,
+            outgoing_anchor,
+            incoming_cue,
+            available_ms,
+            outgoing_fade_ms,
+            min_fade_ms,
+        );
+    }
+
     let tempo_ratio = if cur.bpm > 1.0 && nxt.bpm > 1.0 {
         nxt.bpm / cur.bpm
     } else {
         1.0
     };
 
-    let beat_matchable = cur.beat_confidence >= MIN_BEATMATCH_CONFIDENCE
+    let beat_matchable = matches!(
+        style_pref,
+        AutoMixPreferredStyle::Auto | AutoMixPreferredStyle::DjBlend
+    ) && cur.beat_confidence >= MIN_BEATMATCH_CONFIDENCE
         && nxt.beat_confidence >= MIN_BEATMATCH_CONFIDENCE
         && (tempo_ratio - 1.0).abs() <= MAX_RATE_ALIGNMENT;
 
     let filterable = cur.beat_confidence >= MIN_FILTER_CONFIDENCE
         || nxt.beat_confidence >= MIN_FILTER_CONFIDENCE;
-
-    let available_ms = (current_track_duration_ms - outgoing_anchor - END_GUARD_MS).max(0);
 
     if beat_matchable {
         plan_beat_matched(
@@ -183,6 +267,7 @@ pub fn plan_automix(
     } else if filterable {
         plan_filter_ride(
             cur,
+            nxt,
             outgoing_anchor,
             incoming_cue,
             available_ms,
@@ -263,6 +348,7 @@ fn plan_beat_matched(
 
 fn plan_filter_ride(
     current: &AutoMixAnalysisRaw,
+    next: &AutoMixAnalysisRaw,
     outgoing_anchor: i64,
     incoming_cue: i64,
     available_ms: i64,
@@ -274,7 +360,7 @@ fn plan_filter_ride(
         .max(min_fade_ms)
         .min(MAX_OVERLAP_MS);
     let vocal_overlap =
-        vocal_clash_across(current, current, outgoing_anchor, incoming_cue, fade_ms);
+        vocal_clash_across(current, next, outgoing_anchor, incoming_cue, fade_ms);
     filter_ride_plan(
         outgoing_anchor,
         incoming_cue,
@@ -463,5 +549,150 @@ mod tests {
         assert_eq!(plan.style, AutoMixStyleRaw::EqualPower);
         assert_eq!(plan.fade_ms, 6_000);
         assert_eq!(plan.reason, "no analysis");
+    }
+
+    fn make_analysis<'a>(
+        bpm: f64,
+        confidence: f64,
+        energy: &'a [f32],
+        vocal: &'a [f32],
+        mix_in: &'a [i64],
+        mix_out: &'a [i64],
+    ) -> AutoMixAnalysisRaw<'a> {
+        AutoMixAnalysisRaw {
+            duration_ms: 180_000,
+            bpm,
+            beat_interval_ms: 60_000.0 / bpm,
+            beat_confidence: confidence,
+            downbeat_phase_ms: 0.0,
+            audible_start_ms: 0,
+            intro_end_ms: 2_000,
+            outro_start_ms: 165_000,
+            content_end_ms: 178_000,
+            final_fade_onset_ms: 170_000,
+            mix_in_candidates_ms: mix_in,
+            mix_out_candidates_ms: mix_out,
+            energy_curve: energy,
+            vocal_activity: vocal,
+        }
+    }
+
+    #[test]
+    fn test_preferred_style_modes_and_tuned_thresholds() {
+        let energy = vec![0.7f32; 720];
+        let vocal = vec![0.1f32; 720];
+        let mix_in = [2_000i64];
+        let mix_out = [170_000i64];
+
+        // 0.48 confidence and 6% tempo difference now qualify for DJ_BLEND
+        let cur = make_analysis(120.0, 0.48, &energy, &vocal, &mix_in, &mix_out);
+        let nxt = make_analysis(127.0, 0.48, &energy, &vocal, &mix_in, &mix_out);
+
+        let auto_plan = plan_automix_with_style(
+            Some(&cur),
+            Some(&nxt),
+            180_000,
+            180_000,
+            150_000,
+            6_000,
+            2_000,
+            false,
+            "auto",
+        );
+        assert_eq!(auto_plan.style, AutoMixStyleRaw::DjBlend);
+        assert!(auto_plan.bass_swap);
+        assert!((auto_plan.incoming_playback_rate - (120.0 / 127.0)).abs() < 1e-4);
+
+        let filter_plan = plan_automix_with_style(
+            Some(&cur),
+            Some(&nxt),
+            180_000,
+            180_000,
+            150_000,
+            6_000,
+            2_000,
+            false,
+            "filter_ride",
+        );
+        assert_eq!(filter_plan.style, AutoMixStyleRaw::DjFilter);
+        assert_eq!(filter_plan.incoming_playback_rate, 1.0);
+
+        let eq_plan = plan_automix_with_style(
+            Some(&cur),
+            Some(&nxt),
+            180_000,
+            180_000,
+            150_000,
+            6_000,
+            2_000,
+            false,
+            "equal_power",
+        );
+        assert_eq!(eq_plan.style, AutoMixStyleRaw::EqualPower);
+        assert_eq!(eq_plan.incoming_playback_rate, 1.0);
+
+        let gapless_plan = plan_automix_with_style(
+            Some(&cur),
+            Some(&nxt),
+            180_000,
+            180_000,
+            150_000,
+            6_000,
+            2_000,
+            false,
+            "gapless",
+        );
+        assert_eq!(gapless_plan.style, AutoMixStyleRaw::Gapless);
+        assert_eq!(gapless_plan.fade_ms, 0);
+    }
+
+    #[test]
+    fn test_filter_ride_uses_next_track_for_vocal_clash() {
+        let energy = vec![0.7f32; 720];
+        let cur_vocal = vec![0.9f32; 720];
+        let nxt_quiet_vocal = vec![0.0f32; 720];
+        let nxt_loud_vocal = vec![0.85f32; 720];
+        let mix_in = [2_000i64];
+        let mix_out = [170_000i64];
+
+        let cur = make_analysis(95.0, 0.70, &energy, &cur_vocal, &mix_in, &mix_out);
+        let nxt_quiet = make_analysis(130.0, 0.70, &energy, &nxt_quiet_vocal, &mix_in, &mix_out);
+        let nxt_loud = make_analysis(130.0, 0.70, &energy, &nxt_loud_vocal, &mix_in, &mix_out);
+
+        let quiet_plan = plan_automix_with_style(
+            Some(&cur),
+            Some(&nxt_quiet),
+            180_000,
+            180_000,
+            150_000,
+            6_000,
+            2_000,
+            false,
+            "auto",
+        );
+        assert_eq!(quiet_plan.style, AutoMixStyleRaw::DjFilter);
+        assert!(
+            quiet_plan.vocal_overlap < 0.05,
+            "expected zero vocal clash when next track has no vocals, got {}",
+            quiet_plan.vocal_overlap
+        );
+
+        let loud_plan = plan_automix_with_style(
+            Some(&cur),
+            Some(&nxt_loud),
+            180_000,
+            180_000,
+            150_000,
+            6_000,
+            2_000,
+            false,
+            "auto",
+        );
+        assert_eq!(loud_plan.style, AutoMixStyleRaw::DjFilter);
+        assert!(
+            loud_plan.vocal_overlap > 0.8,
+            "expected high vocal clash when both tracks have vocals, got {}",
+            loud_plan.vocal_overlap
+        );
     }
 }

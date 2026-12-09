@@ -30,7 +30,10 @@ pub mod unified_history;
 pub mod waveform_peaks;
 
 pub use embedded_lyrics::extract_embedded_lyrics;
-pub use planner::{AutoMixAnalysisRaw, AutoMixPlanRaw, AutoMixStyleRaw, plan_automix};
+pub use planner::{
+    AutoMixAnalysisRaw, AutoMixPlanRaw, AutoMixPreferredStyle, AutoMixStyleRaw, plan_automix,
+    plan_automix_with_style,
+};
 pub use spectrum::{Spectrum, SpectrumError};
 pub use tempo::{TempoEstimate, estimate_tempo};
 pub use track_matching::{
