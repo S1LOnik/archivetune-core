@@ -96,6 +96,48 @@ pub fn aggregate_unified_stats_json(
     serde_json::to_string(&stats).map_err(|e| Error::from_reason(e.to_string()))
 }
 
+#[napi(object)]
+pub struct NapiLyricInterval {
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+#[napi(object)]
+pub struct NapiLyricsAlignResult {
+    pub tempo_ratio: f64,
+    pub offset_ms: i32,
+    pub confidence: f64,
+}
+
+#[napi]
+pub fn align_lyrics_to_audio(
+    samples: Float32Array,
+    sample_rate: u32,
+    intervals: Vec<NapiLyricInterval>,
+    track_duration_ms: u32,
+    initial_tempo_ratio: Option<f64>,
+) -> NapiLyricsAlignResult {
+    let core_intervals: Vec<at_core::LyricIntervalMs> = intervals
+        .into_iter()
+        .map(|iv| at_core::LyricIntervalMs {
+            start_ms: iv.start_ms,
+            end_ms: iv.end_ms,
+        })
+        .collect();
+    let res = at_core::align_lyrics_to_audio(
+        samples.as_ref(),
+        sample_rate,
+        &core_intervals,
+        track_duration_ms,
+        initial_tempo_ratio,
+    );
+    NapiLyricsAlignResult {
+        tempo_ratio: res.tempo_ratio,
+        offset_ms: res.offset_ms,
+        confidence: res.confidence,
+    }
+}
+
 #[napi]
 pub fn normalize_history_track_key(title: String, artist: String) -> String {
     at_core::canonical_track_key(&title, &artist)
