@@ -14,6 +14,7 @@ pub mod cue_pls_parser;
 pub mod dsp_filters;
 pub mod embedded_lyrics;
 pub mod http_range_sync;
+pub mod lyrics_align;
 pub mod lyrics_export_lrc;
 pub mod lyrics_parser;
 pub mod planner;
@@ -30,6 +31,7 @@ pub mod unified_history;
 pub mod waveform_peaks;
 
 pub use embedded_lyrics::extract_embedded_lyrics;
+pub use lyrics_align::{LyricIntervalMs, LyricsAlignResult, align_lyrics_to_audio};
 pub use planner::{AutoMixAnalysisRaw, AutoMixPlanRaw, AutoMixStyleRaw, plan_automix};
 pub use spectrum::{Spectrum, SpectrumError};
 pub use tempo::{TempoEstimate, estimate_tempo};
