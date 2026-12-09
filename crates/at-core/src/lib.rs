@@ -26,6 +26,7 @@ pub mod stream_selector;
 pub mod tempo;
 pub mod track_matching;
 pub mod ttml_parser;
+pub mod unified_history;
 pub mod waveform_peaks;
 
 pub use embedded_lyrics::extract_embedded_lyrics;
@@ -36,4 +37,10 @@ pub use track_matching::{
     DURATION_TOLERANCE_MS, MIN_MATCH_SCORE, best_match_index, duration_matches,
     has_version_mismatch, normalize, normalize_title, score, search_artist, search_title,
     significant_tokens, token_overlap,
+};
+pub use unified_history::{
+    DeviceKind, HistoryPlayEvent, HistorySource, LOCAL_REMOTE_DEDUP_WINDOW_MS,
+    REMOTE_DEDUP_WINDOW_MS, RemoteHistoryItem, TopArtistStat, TopTrackStat, UnifiedStats,
+    aggregate_unified_stats, canonical_track_key, merge_remote_history, normalize_history_artist,
+    normalize_history_title,
 };

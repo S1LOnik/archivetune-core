@@ -123,6 +123,8 @@ version = "0.1.0"
 dependencies = [
  "realfft",
  "regex",
+ "serde",
+ "serde_json",
  "unicode-normalization",
 ]
 

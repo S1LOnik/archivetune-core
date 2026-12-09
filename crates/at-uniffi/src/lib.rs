@@ -83,6 +83,44 @@ pub fn romanize_text(text: String) -> String {
 }
 
 #[uniffi::export]
+pub fn merge_remote_history_json(
+    youtube_items_json: String,
+    spotify_items_json: String,
+) -> Result<String, FfiError> {
+    let youtube_items: Vec<at_core::RemoteHistoryItem> = serde_json::from_str(&youtube_items_json)
+        .map_err(|e| FfiError::InvalidInput { msg: e.to_string() })?;
+    let spotify_items: Vec<at_core::RemoteHistoryItem> = serde_json::from_str(&spotify_items_json)
+        .map_err(|e| FfiError::InvalidInput { msg: e.to_string() })?;
+    let merged = at_core::merge_remote_history(&youtube_items, &spotify_items);
+    serde_json::to_string(&merged).map_err(|e| FfiError::Internal { msg: e.to_string() })
+}
+
+#[uniffi::export]
+pub fn aggregate_unified_stats_json(
+    local_events_json: String,
+    remote_items_json: String,
+    window_start_ms: u64,
+    window_end_ms: u64,
+) -> Result<String, FfiError> {
+    let local_events: Vec<at_core::HistoryPlayEvent> = serde_json::from_str(&local_events_json)
+        .map_err(|e| FfiError::InvalidInput { msg: e.to_string() })?;
+    let remote_items: Vec<at_core::RemoteHistoryItem> = serde_json::from_str(&remote_items_json)
+        .map_err(|e| FfiError::InvalidInput { msg: e.to_string() })?;
+    let stats = at_core::aggregate_unified_stats(
+        &local_events,
+        &remote_items,
+        window_start_ms,
+        window_end_ms,
+    );
+    serde_json::to_string(&stats).map_err(|e| FfiError::Internal { msg: e.to_string() })
+}
+
+#[uniffi::export]
+pub fn normalize_history_track_key(title: String, artist: String) -> String {
+    at_core::canonical_track_key(&title, &artist)
+}
+
+#[uniffi::export]
 pub fn parse_pairing_uri(raw_input: String) -> Option<FfiPairingUriData> {
     parse_connect_pairing_input(&raw_input).map(|d| FfiPairingUriData {
         host: d.host,

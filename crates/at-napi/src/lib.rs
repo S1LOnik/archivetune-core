@@ -63,6 +63,44 @@ pub fn romanize_text(text: String) -> String {
     }
 }
 
+#[napi]
+pub fn merge_remote_history_json(
+    youtube_items_json: String,
+    spotify_items_json: String,
+) -> Result<String> {
+    let youtube_items: Vec<at_core::RemoteHistoryItem> =
+        serde_json::from_str(&youtube_items_json).map_err(|e| Error::from_reason(e.to_string()))?;
+    let spotify_items: Vec<at_core::RemoteHistoryItem> =
+        serde_json::from_str(&spotify_items_json).map_err(|e| Error::from_reason(e.to_string()))?;
+    let merged = at_core::merge_remote_history(&youtube_items, &spotify_items);
+    serde_json::to_string(&merged).map_err(|e| Error::from_reason(e.to_string()))
+}
+
+#[napi]
+pub fn aggregate_unified_stats_json(
+    local_events_json: String,
+    remote_items_json: String,
+    window_start_ms: i64,
+    window_end_ms: i64,
+) -> Result<String> {
+    let local_events: Vec<at_core::HistoryPlayEvent> =
+        serde_json::from_str(&local_events_json).map_err(|e| Error::from_reason(e.to_string()))?;
+    let remote_items: Vec<at_core::RemoteHistoryItem> =
+        serde_json::from_str(&remote_items_json).map_err(|e| Error::from_reason(e.to_string()))?;
+    let stats = at_core::aggregate_unified_stats(
+        &local_events,
+        &remote_items,
+        window_start_ms.max(0) as u64,
+        window_end_ms.max(0) as u64,
+    );
+    serde_json::to_string(&stats).map_err(|e| Error::from_reason(e.to_string()))
+}
+
+#[napi]
+pub fn normalize_history_track_key(title: String, artist: String) -> String {
+    at_core::canonical_track_key(&title, &artist)
+}
+
 // --- at-proto ---
 
 #[napi]

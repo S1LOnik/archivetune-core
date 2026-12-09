@@ -7,4 +7,6 @@ license.workspace = true
 [dependencies]
 realfft.workspace = true
 regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 unicode-normalization.workspace = true
