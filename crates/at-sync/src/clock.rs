@@ -1,0 +1,98 @@
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClockSample {
+    pub offset_ms: i64,
+    pub rtt_ms: u64,
+    pub measured_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClockSync {
+    max_samples: usize,
+    samples: VecDeque<ClockSample>,
+}
+
+impl Default for ClockSync {
+    fn default() -> Self {
+        Self::new(8)
+    }
+}
+
+impl ClockSync {
+    pub fn new(max_samples: usize) -> Self {
+        Self {
+            max_samples: max_samples.max(1),
+            samples: VecDeque::new(),
+        }
+    }
+
+    pub fn record_ping_pong(
+        &mut self,
+        t1_client_sent_ms: u64,
+        t2_server_recv_ms: u64,
+        t3_server_sent_ms: u64,
+        t4_client_recv_ms: u64,
+    ) -> ClockSample {
+        let total_elapsed = t4_client_recv_ms.saturating_sub(t1_client_sent_ms);
+        let server_proc = t3_server_sent_ms.saturating_sub(t2_server_recv_ms);
+        let rtt_ms = total_elapsed.saturating_sub(server_proc);
+
+        let offset_i128 = ((t2_server_recv_ms as i128 - t1_client_sent_ms as i128)
+            + (t3_server_sent_ms as i128 - t4_client_recv_ms as i128))
+            / 2;
+        let sample = ClockSample {
+            offset_ms: offset_i128.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            rtt_ms,
+            measured_at_ms: t4_client_recv_ms,
+        };
+
+        if self.samples.len() >= self.max_samples {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+        sample
+    }
+
+    pub fn record_ws_pong(
+        &mut self,
+        client_sent_at_ms: u64,
+        server_time_ms: u64,
+        client_recv_at_ms: u64,
+    ) -> ClockSample {
+        self.record_ping_pong(
+            client_sent_at_ms,
+            server_time_ms,
+            server_time_ms,
+            client_recv_at_ms,
+        )
+    }
+
+    /// Returns the offset from the minimum-RTT sample (best NTP estimate).
+    pub fn estimated_offset_ms(&self) -> i64 {
+        self.samples
+            .iter()
+            .min_by_key(|s| s.rtt_ms)
+            .map(|s| s.offset_ms)
+            .unwrap_or(0)
+    }
+
+    pub fn best_rtt_ms(&self) -> Option<u64> {
+        self.samples.iter().map(|s| s.rtt_ms).min()
+    }
+
+    pub fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn local_to_server_ms(&self, local_ms: u64) -> u64 {
+        (local_ms as i128 + self.estimated_offset_ms() as i128).max(0) as u64
+    }
+
+    pub fn server_to_local_ms(&self, server_ms: u64) -> u64 {
+        (server_ms as i128 - self.estimated_offset_ms() as i128).max(0) as u64
+    }
+}

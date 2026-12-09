@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+.DS_Store
+*.node
+*.so
+*.dylib
+*.dll
+*.db
+*.db-shm
+*.db-wal

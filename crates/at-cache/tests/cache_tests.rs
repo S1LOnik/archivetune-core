@@ -1,0 +1,123 @@
+use at_cache::{CacheObjectRecord, CacheStore};
+use at_proto::{ConnectStatsEvent, ConnectStatsSongMeta, TrackSource};
+
+fn make_event(
+    event_id: &str,
+    play_time_ms: u64,
+    updated_at_ms: u64,
+    device_id: &str,
+) -> ConnectStatsEvent {
+    ConnectStatsEvent {
+        event_uuid: event_id.to_string(),
+        source_device_id: device_id.to_string(),
+        song_id: "song-1".to_string(),
+        timestamp_ms: 1_700_000_000_000,
+        play_time_ms,
+        updated_at_ms,
+        song_meta: ConnectStatsSongMeta {
+            title: "Midnight City".to_string(),
+            artist: "M83".to_string(),
+            album: Some("Hurry Up, We're Dreaming".to_string()),
+            thumbnail_url: None,
+            duration_ms: 243_000,
+            source: TrackSource::Youtube,
+        },
+    }
+}
+
+#[test]
+fn merge_stats_events_is_idempotent_and_respects_lww() {
+    let mut store = CacheStore::open_in_memory().expect("in-memory sqlite");
+
+    let ev1 = make_event("ev-1", 60_000, 1_000, "desktop-1");
+    let r1 = store.merge_stats_events(&[ev1.clone()]).expect("first merge");
+    assert_eq!(r1.accepted_count, 1);
+    assert_eq!(r1.updated_count, 0);
+    assert_eq!(r1.skipped_count, 0);
+    assert_eq!(r1.total_unified_events, 1);
+
+    // Re-applying exact same event is idempotent
+    let r2 = store.merge_stats_events(&[ev1]).expect("duplicate merge");
+    assert_eq!(r2.accepted_count, 0);
+    assert_eq!(r2.updated_count, 0);
+    assert_eq!(r2.skipped_count, 1);
+
+    // Stale update is skipped
+    let stale = make_event("ev-1", 90_000, 900, "android-1");
+    let r3 = store.merge_stats_events(&[stale]).expect("stale merge");
+    assert_eq!(r3.skipped_count, 1);
+
+    // Newer update wins
+    let newer = make_event("ev-1", 120_000, 2_000, "android-1");
+    let r4 = store.merge_stats_events(&[newer]).expect("newer merge");
+    assert_eq!(r4.updated_count, 1);
+
+    let totals = store.stats_totals().expect("totals");
+    assert_eq!(totals.total_events, 1);
+    assert_eq!(totals.total_play_time_ms, 120_000);
+
+    let fetched = store.events_since(0, 10).expect("events_since");
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].play_time_ms, 120_000);
+}
+
+#[test]
+fn peer_cursors_and_lru_eviction_respect_pinned_objects() {
+    let mut store = CacheStore::open_in_memory().expect("in-memory sqlite");
+
+    store.set_peer_cursor("rpi-1", 1_700_000_123_000).expect("set cursor");
+    assert_eq!(
+        store.get_peer_cursor("rpi-1").expect("get cursor"),
+        1_700_000_123_000
+    );
+    assert_eq!(store.get_peer_cursor("unknown").expect("missing cursor"), 0);
+
+    let obj1 = CacheObjectRecord {
+        atid: "yt:a".to_string(),
+        track_id: "a".to_string(),
+        source: TrackSource::Youtube,
+        mime_type: "audio/mp4".to_string(),
+        size_bytes: 500,
+        sha256: "aa".to_string(),
+        local_path: "/tmp/a.m4a".to_string(),
+        created_at_ms: 100,
+        last_accessed_at_ms: 100,
+        pinned: false,
+    };
+    let obj2 = CacheObjectRecord {
+        atid: "yt:b".to_string(),
+        track_id: "b".to_string(),
+        source: TrackSource::Youtube,
+        mime_type: "audio/mp4".to_string(),
+        size_bytes: 600,
+        sha256: "bb".to_string(),
+        local_path: "/tmp/b.m4a".to_string(),
+        created_at_ms: 100,
+        last_accessed_at_ms: 50,
+        pinned: true,
+    };
+    let obj3 = CacheObjectRecord {
+        atid: "yt:c".to_string(),
+        track_id: "c".to_string(),
+        source: TrackSource::Youtube,
+        mime_type: "audio/mp4".to_string(),
+        size_bytes: 700,
+        sha256: "cc".to_string(),
+        local_path: "/tmp/c.m4a".to_string(),
+        created_at_ms: 100,
+        last_accessed_at_ms: 200,
+        pinned: false,
+    };
+
+    store.upsert_cache_object(&obj1).unwrap();
+    store.upsert_cache_object(&obj2).unwrap();
+    store.upsert_cache_object(&obj3).unwrap();
+
+    // Total = 1800 bytes. Evict down to <= 1300 bytes -> unpinned oldest `yt:a` (500) must be evicted,
+    // leaving pinned `yt:b` (600) + `yt:c` (700) = 1300 bytes.
+    let evicted = store.evict_lru(1300).expect("evict_lru");
+    assert_eq!(evicted, vec!["yt:a".to_string()]);
+    assert!(store.get_cache_object("yt:a").unwrap().is_none());
+    assert!(store.get_cache_object("yt:b").unwrap().is_some());
+    assert!(store.get_cache_object("yt:c").unwrap().is_some());
+}

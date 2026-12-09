@@ -1,0 +1,19 @@
+[package]
+name = "at-napi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+at-core = { path = "../at-core" }
+at-proto = { path = "../at-proto" }
+at-pair = { path = "../at-pair" }
+at-sync = { path = "../at-sync" }
+at-cache = { path = "../at-cache" }
+hex.workspace = true
+napi.workspace = true
+napi-derive.workspace = true
+serde_json.workspace = true

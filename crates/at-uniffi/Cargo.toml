@@ -1,0 +1,19 @@
+[package]
+name = "at-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+at-core = { path = "../at-core" }
+at-proto = { path = "../at-proto" }
+at-pair = { path = "../at-pair" }
+at-sync = { path = "../at-sync" }
+at-cache = { path = "../at-cache" }
+hex.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uniffi.workspace = true

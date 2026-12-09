@@ -1,0 +1,16 @@
+[package]
+name = "at-pair"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+at-proto = { path = "../at-proto" }
+hex.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snow.workspace = true
+spake2.workspace = true
+thiserror.workspace = true
