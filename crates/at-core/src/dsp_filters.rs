@@ -104,8 +104,8 @@ impl SvfFilterProcessor {
     }
 
     fn active_bands(&self) -> (bool, bool) {
-        let low_active = self.target_low_hz < OPEN_HZ - SETTLED_HZ
-            || self.current_low_hz < OPEN_HZ - SETTLED_HZ;
+        let low_active =
+            self.target_low_hz < OPEN_HZ - SETTLED_HZ || self.current_low_hz < OPEN_HZ - SETTLED_HZ;
         let high_active = self.target_high_hz > OFF_HZ + HPF_SETTLED_HZ
             || self.current_high_hz > OFF_HZ + HPF_SETTLED_HZ;
         (low_active, high_active)

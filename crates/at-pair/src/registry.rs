@@ -48,7 +48,12 @@ impl DeviceRegistry {
         record
     }
 
-    pub fn verify_key(&mut self, device_id: &str, public_key: &[u8; 32], now_ms: u64) -> Result<(), PairError> {
+    pub fn verify_key(
+        &mut self,
+        device_id: &str,
+        public_key: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<(), PairError> {
         let Some(rec) = self.devices.get_mut(device_id) else {
             return Err(PairError::UntrustedDevice(device_id.to_string()));
         };

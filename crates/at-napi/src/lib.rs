@@ -167,13 +167,12 @@ pub fn compute_effective_position(
     now_local_ms: i64,
     clock_offset_ms: i64,
 ) -> Result<i64> {
-    let state: PlaybackState =
-        serde_json::from_str(&playback_state_json).map_err(|e| Error::from_reason(e.to_string()))?;
-    Ok(at_proto::compute_effective_position_ms(
-        &state,
-        now_local_ms.max(0) as u64,
-        clock_offset_ms,
-    ) as i64)
+    let state: PlaybackState = serde_json::from_str(&playback_state_json)
+        .map_err(|e| Error::from_reason(e.to_string()))?;
+    Ok(
+        at_proto::compute_effective_position_ms(&state, now_local_ms.max(0) as u64, clock_offset_ms)
+            as i64,
+    )
 }
 
 #[napi]
@@ -213,8 +212,12 @@ pub fn spake2_roundtrip_derive_key(
     let b = Spake2Session::start(Spake2Role::Responder, &pin, &initiator_id, &responder_id);
     let msg_a = a.outbound_message().to_vec();
     let msg_b = b.outbound_message().to_vec();
-    let key_a = a.finish(&msg_b).map_err(|e| Error::from_reason(e.to_string()))?;
-    let key_b = b.finish(&msg_a).map_err(|e| Error::from_reason(e.to_string()))?;
+    let key_a = a
+        .finish(&msg_b)
+        .map_err(|e| Error::from_reason(e.to_string()))?;
+    let key_b = b
+        .finish(&msg_a)
+        .map_err(|e| Error::from_reason(e.to_string()))?;
     if key_a != key_b {
         return Err(Error::from_reason("SPAKE2 key mismatch"));
     }
@@ -246,21 +249,30 @@ impl QueueCrdtHandle {
     ) -> Result<String> {
         let track =
             serde_json::from_str(&track_json).map_err(|e| Error::from_reason(e.to_string()))?;
-        let mut guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         let op = guard.local_insert(item_id, after_item_id, track);
         serde_json::to_string(&op).map_err(|e| Error::from_reason(e.to_string()))
     }
 
     #[napi]
     pub fn local_move(&self, item_id: String, after_item_id: Option<String>) -> Result<String> {
-        let mut guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         let op = guard.local_move(item_id, after_item_id);
         serde_json::to_string(&op).map_err(|e| Error::from_reason(e.to_string()))
     }
 
     #[napi]
     pub fn local_remove(&self, item_id: String) -> Result<String> {
-        let mut guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         let op = guard.local_remove(item_id);
         serde_json::to_string(&op).map_err(|e| Error::from_reason(e.to_string()))
     }
@@ -269,13 +281,19 @@ impl QueueCrdtHandle {
     pub fn apply_op_json(&self, op_json: String) -> Result<bool> {
         let op: QueueOp =
             serde_json::from_str(&op_json).map_err(|e| Error::from_reason(e.to_string()))?;
-        let mut guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(guard.apply(op))
     }
 
     #[napi]
     pub fn materialize_json(&self) -> Result<String> {
-        let guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         let items = guard.materialize();
         serde_json::to_string(&items).map_err(|e| Error::from_reason(e.to_string()))
     }
@@ -302,7 +320,10 @@ impl ClockSyncHandle {
         server_time_ms: i64,
         client_recv_at_ms: i64,
     ) -> Result<i64> {
-        let mut guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         let sample = guard.record_ws_pong(
             client_sent_at_ms.max(0) as u64,
             server_time_ms.max(0) as u64,
@@ -313,15 +334,31 @@ impl ClockSyncHandle {
 
     #[napi]
     pub fn estimated_offset_ms(&self) -> Result<i64> {
-        let guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         Ok(guard.estimated_offset_ms())
     }
 
     #[napi]
     pub fn schedule_handoff_json(&self, now_local_ms: i64, min_lead_ms: i64) -> Result<String> {
-        let guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
-        let plan = schedule_handoff(now_local_ms.max(0) as u64, &guard, min_lead_ms.max(0) as u64);
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let plan = schedule_handoff(
+            now_local_ms.max(0) as u64,
+            &guard,
+            min_lead_ms.max(0) as u64,
+        );
         serde_json::to_string(&plan).map_err(|e| Error::from_reason(e.to_string()))
+    }
+}
+
+impl Default for ClockSyncHandle {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -354,7 +391,10 @@ impl CacheStoreHandle {
     pub fn merge_stats_json(&self, events_json: String) -> Result<String> {
         let events: Vec<ConnectStatsEvent> =
             serde_json::from_str(&events_json).map_err(|e| Error::from_reason(e.to_string()))?;
-        let mut guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         let report = guard
             .merge_stats_events(&events)
             .map_err(|e| Error::from_reason(e.to_string()))?;
@@ -363,7 +403,10 @@ impl CacheStoreHandle {
 
     #[napi]
     pub fn events_since_json(&self, since_ms: i64, limit: u32) -> Result<String> {
-        let guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         let events = guard
             .events_since(since_ms.max(0) as u64, limit)
             .map_err(|e| Error::from_reason(e.to_string()))?;
@@ -374,7 +417,10 @@ impl CacheStoreHandle {
     pub fn upsert_cache_object_json(&self, record_json: String) -> Result<()> {
         let rec: CacheObjectRecord =
             serde_json::from_str(&record_json).map_err(|e| Error::from_reason(e.to_string()))?;
-        let guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         guard
             .upsert_cache_object(&rec)
             .map_err(|e| Error::from_reason(e.to_string()))
@@ -382,7 +428,10 @@ impl CacheStoreHandle {
 
     #[napi]
     pub fn evict_lru(&self, max_bytes: i64) -> Result<Vec<String>> {
-        let mut guard = self.inner.lock().map_err(|e| Error::from_reason(e.to_string()))?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|e| Error::from_reason(e.to_string()))?;
         guard
             .evict_lru(max_bytes.max(0) as u64)
             .map_err(|e| Error::from_reason(e.to_string()))

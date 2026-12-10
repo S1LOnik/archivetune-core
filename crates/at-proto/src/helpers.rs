@@ -1,6 +1,6 @@
 use crate::v1::{CONNECT_DEFAULT_PORT, PlaybackState};
 use serde::{Deserialize, Serialize};
-use std::cmp::{max, min};
+use std::cmp::min;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
@@ -135,6 +135,6 @@ pub fn clamp_volume(volume: f32) -> f32 {
     if volume.is_nan() {
         1.0
     } else {
-        max(0, min(1000, (volume * 1000.0).round() as i32)) as f32 / 1000.0
+        ((volume * 1000.0).round() as i32).clamp(0, 1000) as f32 / 1000.0
     }
 }

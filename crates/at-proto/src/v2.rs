@@ -142,6 +142,7 @@ pub struct CacheRangeRequest {
 /// 3. Virtual bridge LAN (docker/veth/virbr/br-)
 /// 4. Tailscale / CGNAT (100.64.0.0/10)
 /// 5. Relay
+///
 /// Within the same tier, lower measured `latency_ms` wins, then `priority`, then `host`.
 pub fn rank_endpoints(endpoints: &[Endpoint]) -> Vec<Endpoint> {
     let mut ranked = endpoints.to_vec();
