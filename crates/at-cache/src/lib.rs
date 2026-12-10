@@ -234,9 +234,8 @@ impl CacheStore {
         )?;
         let rows = stmt.query_map(params![since_ms as i64, limit as i64], |row| {
             let source_raw: String = row.get(11)?;
-            let source: TrackSource =
-                serde_json::from_value(serde_json::Value::String(source_raw))
-                    .unwrap_or(TrackSource::Youtube);
+            let source: TrackSource = serde_json::from_value(serde_json::Value::String(source_raw))
+                .unwrap_or(TrackSource::Youtube);
             Ok(ConnectStatsEvent {
                 event_uuid: row.get(0)?,
                 source_device_id: row.get(1)?,
@@ -361,7 +360,9 @@ impl CacheStore {
     pub fn total_cache_bytes(&self) -> Result<u64, CacheError> {
         let total: Option<i64> =
             self.conn
-                .query_row("SELECT SUM(size_bytes) FROM cache_objects", [], |r| r.get(0))?;
+                .query_row("SELECT SUM(size_bytes) FROM cache_objects", [], |r| {
+                    r.get(0)
+                })?;
         Ok(total.unwrap_or(0).max(0) as u64)
     }
 
@@ -379,7 +380,9 @@ impl CacheStore {
             let mut stmt = tx.prepare(
                 "SELECT atid, size_bytes FROM cache_objects WHERE pinned = 0 ORDER BY last_accessed_at_ms ASC",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+            })?;
             for row in rows {
                 let (atid, size) = row?;
                 victims.push((atid, size));

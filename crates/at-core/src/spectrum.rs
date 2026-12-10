@@ -3,11 +3,15 @@
 // GPL-3.0 License | Contributors: see git history
 // Do not remove or alter this notice. - Per GPL-3.0 Section 4 & Section 5
 
+use std::f32::consts::TAU;
 use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use realfft::num_complex::Complex32;
 use realfft::{RealFftPlanner, RealToComplex};
+use serde::{Deserialize, Serialize};
 
 /// An AutoMix FFT plan and reusable buffers for one stream of real PCM frames.
 pub struct Spectrum {
@@ -159,5 +163,611 @@ mod tests {
                 Err(SpectrumError::UnsupportedSize)
             ));
         }
+    }
+}
+
+/// Canonical acoustic audit verdicts aligned with `acousticAudit.ts`.
+pub const VERDICT_TRUE_LOSSLESS: &str = "TRUE_LOSSLESS";
+pub const VERDICT_UPSCALED_LOSSY: &str = "UPSCALED_LOSSY";
+pub const VERDICT_SUSPECTED_TRANSCODE: &str = "SUSPECTED_TRANSCODE";
+pub const VERDICT_HIGH_QUALITY_LOSSY: &str = "HIGH_QUALITY_LOSSY";
+
+const AUDIT_FFT_SIZE: usize = 4096;
+const AUDIT_HOP_SIZE: usize = 2048;
+const MAX_AUDIT_WINDOWS: usize = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpectrogramRange {
+    /// Full audible-to-Nyquist frequency span (`0 Hz .. sample_rate / 2`).
+    Full,
+    /// High-frequency inspection span (`10_000 Hz .. min(22_050 Hz, nyquist_hz)`).
+    Zoom,
+}
+
+/// Flat 2D STFT spectrogram ready for canvas / Compose bitmap rendering.
+///
+/// Memory layout is strictly row-major: `pixels[row * width + col]` where
+/// `row = 0` corresponds to `max_freq_hz` (top of image), `row = height - 1`
+/// corresponds to `min_freq_hz` (bottom of image), and `col = 0 .. width`
+/// sweeps time monotonically from `0` to `duration_ms`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpectrogramData {
+    pub width: u32,
+    pub height: u32,
+    pub min_freq_hz: f32,
+    pub max_freq_hz: f32,
+    pub min_db: f32,
+    pub max_db: f32,
+    pub duration_ms: u64,
+    /// Explicitly documents pixel layout (`"row-major-top-to-bottom-high-to-low"`).
+    pub layout: String,
+    pub pixels: Vec<u8>,
+}
+
+/// Acoustic authenticity audit result aligned with `acousticAudit.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AcousticAuditReport {
+    /// One of `TRUE_LOSSLESS`, `UPSCALED_LOSSY`, `SUSPECTED_TRANSCODE`, `HIGH_QUALITY_LOSSY`.
+    pub verdict: String,
+    pub cutoff_hz: f32,
+    pub roll_off_hz: f32,
+    pub nyquist_hz: f32,
+    pub high_band_energy_ratio: f64,
+    pub sample_rate: u32,
+    pub bit_depth: u32,
+    pub bitrate_kbps: u32,
+    pub codec: String,
+    pub container: String,
+    pub is_true_lossless: bool,
+    pub confidence: f32,
+    pub reason: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditError {
+    InvalidInput(String),
+    Io(String),
+    Decode(String),
+}
+
+impl fmt::Display for AuditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid audit input: {msg}"),
+            Self::Io(msg) => write!(f, "audit I/O error: {msg}"),
+            Self::Decode(msg) => write!(f, "audio decode error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AuditError {}
+
+fn hann_window(size: usize) -> Vec<f32> {
+    (0..size)
+        .map(|i| 0.5 * (1.0 - (TAU * i as f32 / size as f32).cos()))
+        .collect()
+}
+
+fn select_window_offsets(total_samples: usize, fft_size: usize, max_windows: usize) -> Vec<usize> {
+    if total_samples == 0 {
+        return Vec::new();
+    }
+    if total_samples <= fft_size {
+        return vec![0];
+    }
+    let last_start = total_samples - fft_size;
+    let total_possible = last_start / AUDIT_HOP_SIZE + 1;
+    if total_possible <= max_windows {
+        return (0..total_possible)
+            .map(|idx| idx * AUDIT_HOP_SIZE)
+            .collect();
+    }
+    (0..max_windows)
+        .map(|idx| {
+            let num = idx * last_start;
+            let den = max_windows.saturating_sub(1).max(1);
+            num / den
+        })
+        .collect()
+}
+
+fn compute_averaged_db_spectrum(
+    samples: &[f32],
+    sample_rate: u32,
+    fft_size: usize,
+) -> Result<(Vec<f32>, f32), AuditError> {
+    if sample_rate == 0 || samples.is_empty() {
+        return Err(AuditError::InvalidInput(
+            "samples must be non-empty with sample_rate > 0".into(),
+        ));
+    }
+    let mut planner = RealFftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(fft_size);
+    let window = hann_window(fft_size);
+    let window_sum: f32 = window.iter().sum::<f32>().max(1.0);
+    let bin_count = fft_size / 2 + 1;
+    let mut power_accum = vec![0.0f64; bin_count];
+    let offsets = select_window_offsets(samples.len(), fft_size, MAX_AUDIT_WINDOWS);
+    let mut input_buf = vec![0.0f32; fft_size];
+    let mut spectrum_buf = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
+
+    for &start in &offsets {
+        input_buf.fill(0.0);
+        let available = (samples.len().saturating_sub(start)).min(fft_size);
+        for i in 0..available {
+            input_buf[i] = samples[start + i] * window[i];
+        }
+        fft.process_with_scratch(&mut input_buf, &mut spectrum_buf, &mut scratch)
+            .map_err(|e| AuditError::Decode(format!("fft failed: {e}")))?;
+        let norm_scale = 2.0 / window_sum;
+        for (i, c) in spectrum_buf.iter().enumerate() {
+            let mag = c.norm() * norm_scale;
+            power_accum[i] += (mag as f64) * (mag as f64);
+        }
+    }
+
+    let window_count = offsets.len().max(1) as f64;
+    let mut db_bins = Vec::with_capacity(bin_count);
+    let mut max_db = -140.0f32;
+    for power in &power_accum {
+        let avg_power = (*power / window_count).max(1e-18);
+        let db = (10.0 * avg_power.log10()) as f32;
+        if db.is_finite() && db > max_db {
+            max_db = db;
+        }
+        db_bins.push(db);
+    }
+    Ok((db_bins, max_db))
+}
+
+/// Analyze decoded mono PCM samples directly against the acoustic cutoff/roll-off schema.
+pub fn analyze_acoustic_samples(
+    samples: &[f32],
+    sample_rate: u32,
+    bit_depth: u32,
+    bitrate_kbps: u32,
+    codec: &str,
+    container: &str,
+) -> Result<AcousticAuditReport, AuditError> {
+    let nyquist_hz = sample_rate as f32 * 0.5;
+    let (db_bins, max_db) = compute_averaged_db_spectrum(samples, sample_rate, AUDIT_FFT_SIZE)?;
+    let bin_count = db_bins.len();
+    let freq_step = sample_rate as f32 / AUDIT_FFT_SIZE as f32;
+    let threshold_db = (max_db - 42.0).max(-96.0);
+
+    // Highest bin sustaining meaningful spectral energy above noise floor / -42 dB threshold.
+    let mut cutoff_bin = 0usize;
+    for (bin, &db) in db_bins.iter().enumerate() {
+        if db >= threshold_db {
+            cutoff_bin = bin;
+        }
+    }
+    let cutoff_hz = ((cutoff_bin as f32) * freq_step).min(nyquist_hz);
+
+    // Linear-energy 99% roll-off frequency plus [20.5-22.05 kHz] vs [1-15 kHz] energy ratio.
+    let mut total_energy = 0.0f64;
+    let mut low_mid_energy = 0.0f64;
+    let mut high_band_energy = 0.0f64;
+    let mut linear_bins = Vec::with_capacity(bin_count);
+
+    for (bin, &db) in db_bins.iter().enumerate() {
+        let freq = bin as f32 * freq_step;
+        let power = 10.0f64.powf((db as f64) / 10.0);
+        linear_bins.push(power);
+        total_energy += power;
+        if (1_000.0..=15_000.0).contains(&freq) {
+            low_mid_energy += power;
+        }
+        if (20_500.0..=22_050.0).contains(&freq) {
+            high_band_energy += power;
+        }
+    }
+
+    let mut cumulative = 0.0f64;
+    let mut roll_off_hz = cutoff_hz;
+    if total_energy > 0.0 {
+        let target = total_energy * 0.99;
+        for (bin, &power) in linear_bins.iter().enumerate() {
+            cumulative += power;
+            if cumulative >= target {
+                roll_off_hz = (bin as f32 * freq_step).min(nyquist_hz);
+                break;
+            }
+        }
+    }
+
+    let high_band_energy_ratio = if low_mid_energy > 0.0 {
+        high_band_energy / low_mid_energy
+    } else {
+        0.0
+    };
+
+    // Match acousticAudit.ts / audioDsp.ts cutoff rules cleanly across sample rates.
+    let expected_lossless_floor = nyquist_hz.min(20_200.0);
+    let expected_rolloff_floor = nyquist_hz.min(19_500.0);
+    let is_true_lossless = cutoff_hz >= expected_lossless_floor
+        || (roll_off_hz >= expected_rolloff_floor && high_band_energy_ratio > 1e-6);
+
+    let (verdict, confidence, reason) = if is_true_lossless {
+        (
+            VERDICT_TRUE_LOSSLESS.to_string(),
+            0.94,
+            format!(
+                "Spectral shelf extends to {:.0} Hz (99% roll-off {:.0} Hz, Nyquist {:.0} Hz)",
+                cutoff_hz, roll_off_hz, nyquist_hz
+            ),
+        )
+    } else if cutoff_hz < 16_200.0 {
+        (
+            VERDICT_SUSPECTED_TRANSCODE.to_string(),
+            0.91,
+            format!(
+                "Sharp brickwall cutoff at {:.0} Hz (< 16.2 kHz), consistent with low-bitrate lossy transcode",
+                cutoff_hz
+            ),
+        )
+    } else {
+        (
+            VERDICT_UPSCALED_LOSSY.to_string(),
+            0.84,
+            format!(
+                "Spectral cutoff at {:.0} Hz below lossless ceiling ({:.0} Hz), indicative of 320 kbps lossy source",
+                cutoff_hz, expected_lossless_floor
+            ),
+        )
+    };
+
+    let summary = format!(
+        "{verdict}: cutoff {cutoff_hz:.0} Hz, roll-off {roll_off_hz:.0} Hz, {sample_rate} Hz / {bit_depth}-bit ({codec})"
+    );
+
+    Ok(AcousticAuditReport {
+        verdict,
+        cutoff_hz,
+        roll_off_hz,
+        nyquist_hz,
+        high_band_energy_ratio,
+        sample_rate,
+        bit_depth,
+        bitrate_kbps,
+        codec: codec.to_string(),
+        container: container.to_string(),
+        is_true_lossless,
+        confidence,
+        reason,
+        summary,
+    })
+}
+
+/// Audit encoded audio bytes by decoding PCM when lossless (FLAC / fMP4-FLAC / WAV)
+/// or classifying lossy containers from container/bitrate metadata.
+pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError> {
+    if bytes.is_empty() {
+        return Err(AuditError::InvalidInput("empty audio payload".into()));
+    }
+    match crate::flac_remux::decode_audio_bytes_to_mono(bytes) {
+        Ok(pcm) => {
+            let approx_bitrate_kbps = if pcm.total_samples_per_channel > 0 && pcm.sample_rate > 0 {
+                let dur_s = pcm.total_samples_per_channel as f64 / pcm.sample_rate as f64;
+                if dur_s > 0.0 {
+                    ((bytes.len() as f64 * 8.0) / dur_s / 1000.0).round() as u32
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            analyze_acoustic_samples(
+                &pcm.samples,
+                pcm.sample_rate,
+                pcm.bit_depth,
+                approx_bitrate_kbps,
+                &pcm.codec,
+                &pcm.container,
+            )
+        }
+        Err(decode_err) => {
+            let meta = crate::audio_tags::read_audio_metadata_bytes(bytes, None);
+            let upper_codec = meta.codec.to_ascii_uppercase();
+            let is_lossy_container = matches!(
+                upper_codec.as_str(),
+                "OPUS" | "VORBIS" | "AAC" | "MP3" | "MPEG" | "ALAC"
+            ) || matches!(
+                meta.container.as_str(),
+                "Opus/OGG" | "Ogg Vorbis" | "M4A/AAC" | "MP3"
+            );
+            if !is_lossy_container {
+                return Err(AuditError::Decode(decode_err.to_string()));
+            }
+            let sample_rate = meta.sample_rate.max(44_100);
+            let nyquist_hz = sample_rate as f32 * 0.5;
+            let bitrate = meta.average_bitrate_kbps;
+            let is_hq_lossy = (upper_codec == "OPUS" && (bitrate == 0 || bitrate >= 128))
+                || (bitrate == 0 || bitrate >= 192);
+            let (verdict, cutoff_hz, confidence, reason) = if is_hq_lossy {
+                (
+                    VERDICT_HIGH_QUALITY_LOSSY.to_string(),
+                    nyquist_hz.min(20_000.0),
+                    0.82,
+                    format!(
+                        "{} stream in {} ({} kbps): genuine high-efficiency lossy distribution",
+                        meta.codec, meta.container, bitrate
+                    ),
+                )
+            } else {
+                (
+                    VERDICT_SUSPECTED_TRANSCODE.to_string(),
+                    15_500.0f32.min(nyquist_hz),
+                    0.78,
+                    format!(
+                        "Low-bitrate {} stream ({} kbps) in {}",
+                        meta.codec, bitrate, meta.container
+                    ),
+                )
+            };
+            let summary = format!(
+                "{verdict}: {} / {} ({} kbps)",
+                meta.container, meta.codec, bitrate
+            );
+            Ok(AcousticAuditReport {
+                verdict,
+                cutoff_hz,
+                roll_off_hz: cutoff_hz,
+                nyquist_hz,
+                high_band_energy_ratio: 0.0,
+                sample_rate,
+                bit_depth: meta.bit_depth,
+                bitrate_kbps: bitrate,
+                codec: meta.codec,
+                container: meta.container,
+                is_true_lossless: false,
+                confidence,
+                reason,
+                summary,
+            })
+        }
+    }
+}
+
+/// Audit an audio file on disk and return `AcousticAuditReport`.
+pub fn audit_audio_file(path: &Path) -> Result<AcousticAuditReport, AuditError> {
+    let bytes = fs::read(path)
+        .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?;
+    audit_audio_bytes(&bytes)
+}
+
+/// Build a 2D row-major dB-normalized STFT spectrogram directly from mono PCM samples.
+///
+/// Row `0` is `max_freq_hz` (top) down to `row = height - 1` = `min_freq_hz` (bottom).
+/// Columns sweep monotonically from time `0` to `duration_ms`.
+pub fn build_spectrogram_from_samples(
+    samples: &[f32],
+    sample_rate: u32,
+    width: u32,
+    height: u32,
+    range: SpectrogramRange,
+) -> Result<SpectrogramData, AuditError> {
+    if width == 0 || height == 0 || sample_rate == 0 || samples.is_empty() {
+        return Err(AuditError::InvalidInput(
+            "width, height, sample_rate, and samples must all be non-zero".into(),
+        ));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let nyquist = sample_rate as f32 * 0.5;
+    let (min_freq_hz, max_freq_hz) = match range {
+        SpectrogramRange::Full => (0.0, nyquist),
+        SpectrogramRange::Zoom => {
+            let high = nyquist.min(22_050.0);
+            let low = 10_000.0f32.min(high * 0.5);
+            (low, high)
+        }
+    };
+    let fft_size = 4096usize;
+    let mut planner = RealFftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(fft_size);
+    let window = hann_window(fft_size);
+    let window_sum: f32 = window.iter().sum::<f32>().max(1.0);
+    let norm_scale = 2.0 / window_sum;
+    let bin_count = fft_size / 2 + 1;
+    let freq_per_bin = sample_rate as f32 / fft_size as f32;
+
+    let min_db = -100.0f32;
+    let max_db = 0.0f32;
+    let db_span = max_db - min_db;
+
+    let mut input_buf = vec![0.0f32; fft_size];
+    let mut spectrum_buf = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
+
+    // Map each pixel row `[0..h)` cleanly onto overlapping `[start_bin..=end_bin]` ranges.
+    let freq_span = (max_freq_hz - min_freq_hz).max(1.0);
+    let mut row_bin_ranges = Vec::with_capacity(h);
+    for row in 0..h {
+        let top_frac = 1.0 - (row as f32 / h as f32);
+        let bot_frac = 1.0 - ((row + 1) as f32 / h as f32);
+        let f_high = min_freq_hz + top_frac * freq_span;
+        let f_low = min_freq_hz + bot_frac * freq_span;
+        let b_low =
+            ((f_low / freq_per_bin).floor() as isize).clamp(0, (bin_count - 1) as isize) as usize;
+        let b_high =
+            ((f_high / freq_per_bin).ceil() as isize).clamp(0, (bin_count - 1) as isize) as usize;
+        row_bin_ranges.push((b_low.min(b_high), b_low.max(b_high)));
+    }
+
+    let mut pixels = vec![0u8; w * h];
+    let max_start = samples.len().saturating_sub(fft_size);
+
+    for col in 0..w {
+        let start = if w <= 1 {
+            0
+        } else {
+            (col * max_start) / (w - 1)
+        };
+        input_buf.fill(0.0);
+        let avail = (samples.len().saturating_sub(start)).min(fft_size);
+        for i in 0..avail {
+            input_buf[i] = samples[start + i] * window[i];
+        }
+        fft.process_with_scratch(&mut input_buf, &mut spectrum_buf, &mut scratch)
+            .map_err(|e| AuditError::Decode(format!("spectrogram fft failed: {e}")))?;
+
+        for (row, &(b_low, b_high)) in row_bin_ranges.iter().enumerate() {
+            let mut peak_mag = 0.0f32;
+            for c in &spectrum_buf[b_low..=b_high] {
+                let mag = c.norm() * norm_scale;
+                if mag > peak_mag {
+                    peak_mag = mag;
+                }
+            }
+            let db = 20.0 * peak_mag.max(1e-6).log10();
+            let norm = ((db - min_db) / db_span).clamp(0.0, 1.0);
+            pixels[row * w + col] = (norm * 255.0).round() as u8;
+        }
+    }
+
+    let duration_ms = ((samples.len() as u128 * 1000) / sample_rate as u128) as u64;
+    Ok(SpectrogramData {
+        width,
+        height,
+        min_freq_hz,
+        max_freq_hz,
+        min_db,
+        max_db,
+        duration_ms,
+        layout: "row-major-top-to-bottom-high-to-low".to_string(),
+        pixels,
+    })
+}
+
+/// Build a 2D spectrogram from encoded lossless audio bytes (Native FLAC / fMP4-FLAC / WAV).
+pub fn build_spectrogram_from_bytes(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    range: SpectrogramRange,
+) -> Result<SpectrogramData, AuditError> {
+    let pcm = crate::flac_remux::decode_audio_bytes_to_mono(bytes)
+        .map_err(|e| AuditError::Decode(e.to_string()))?;
+    build_spectrogram_from_samples(&pcm.samples, pcm.sample_rate, width, height, range)
+}
+
+/// Build a 2D spectrogram from an audio file on disk.
+pub fn build_spectrogram_from_file(
+    path: &Path,
+    width: u32,
+    height: u32,
+    range: SpectrogramRange,
+) -> Result<SpectrogramData, AuditError> {
+    let bytes = fs::read(path)
+        .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?;
+    build_spectrogram_from_bytes(&bytes, width, height, range)
+}
+
+#[cfg(test)]
+mod audit_and_spectrogram_tests {
+    use super::*;
+
+    fn synth_sine_mix(sample_rate: u32, seconds: f32, freqs_amps: &[(f32, f32)]) -> Vec<f32> {
+        let len = (sample_rate as f32 * seconds) as usize;
+        (0..len)
+            .map(|n| {
+                let t = n as f32 / sample_rate as f32;
+                freqs_amps
+                    .iter()
+                    .map(|&(f, a)| a * (TAU * f * t).sin())
+                    .sum::<f32>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn audit_verdicts_distinguish_true_lossless_upscaled_and_transcode() {
+        // Broadband + ultrasonic content above 20.5 kHz -> TRUE_LOSSLESS
+        let lossless = synth_sine_mix(
+            44_100,
+            1.5,
+            &[
+                (440.0, 0.4),
+                (5_000.0, 0.25),
+                (14_000.0, 0.15),
+                (21_000.0, 0.08),
+            ],
+        );
+        let r_lossless =
+            analyze_acoustic_samples(&lossless, 44_100, 16, 950, "FLAC", "Native FLAC").unwrap();
+        assert_eq!(r_lossless.verdict, VERDICT_TRUE_LOSSLESS);
+        assert!(r_lossless.is_true_lossless);
+        assert!(r_lossless.cutoff_hz >= 20_200.0);
+        assert!(r_lossless.high_band_energy_ratio > 1e-4);
+
+        // Ceiling around 18.5 kHz (typical 320k MP3/AAC shelf) -> UPSCALED_LOSSY
+        let upscaled = synth_sine_mix(44_100, 1.5, &[(440.0, 0.4), (18_500.0, 0.1)]);
+        let r_upscaled =
+            analyze_acoustic_samples(&upscaled, 44_100, 16, 920, "FLAC", "Native FLAC").unwrap();
+        assert_eq!(r_upscaled.verdict, VERDICT_UPSCALED_LOSSY);
+        assert!(!r_upscaled.is_true_lossless);
+
+        // Low-pass cutoff at 14 kHz (e.g. 128k transcode) -> SUSPECTED_TRANSCODE
+        let transcode = synth_sine_mix(44_100, 1.5, &[(440.0, 0.4), (14_000.0, 0.15)]);
+        let r_transcode =
+            analyze_acoustic_samples(&transcode, 44_100, 16, 800, "FLAC", "Native FLAC").unwrap();
+        assert_eq!(r_transcode.verdict, VERDICT_SUSPECTED_TRANSCODE);
+        assert!(!r_transcode.is_true_lossless);
+        assert!(r_transcode.cutoff_hz < 16_200.0);
+    }
+
+    #[test]
+    fn spectrogram_full_and_zoom_locate_sine_peak_and_dimensions() {
+        let tone = synth_sine_mix(44_100, 1.0, &[(15_000.0, 0.8)]);
+
+        let full =
+            build_spectrogram_from_samples(&tone, 44_100, 128, 64, SpectrogramRange::Full).unwrap();
+        assert_eq!(full.width, 128);
+        assert_eq!(full.height, 64);
+        assert_eq!(full.pixels.len(), 128 * 64);
+        assert_eq!(full.min_freq_hz, 0.0);
+        assert!((full.max_freq_hz - 22_050.0).abs() < 1.0);
+        assert!(full.duration_ms >= 990);
+
+        let zoom = build_spectrogram_from_samples(&tone, 44_100, 256, 128, SpectrogramRange::Zoom)
+            .unwrap();
+        assert_eq!(zoom.width, 256);
+        assert_eq!(zoom.height, 128);
+        assert_eq!(zoom.pixels.len(), 256 * 128);
+        assert!((zoom.min_freq_hz - 10_000.0).abs() < 1.0);
+        assert!((zoom.max_freq_hz - 22_050.0).abs() < 1.0);
+
+        // Check mid-song column in Zoom: 15 kHz out of [10_000..22_050] sits around ~59% from top.
+        let mid_col = 128usize;
+        let mut best_row = 0usize;
+        let mut best_val = 0u8;
+        let mut min_val = u8::MAX;
+        for row in 0..zoom.height as usize {
+            let v = zoom.pixels[row * zoom.width as usize + mid_col];
+            if v > best_val {
+                best_val = v;
+                best_row = row;
+            }
+            if v < min_val {
+                min_val = v;
+            }
+        }
+        assert!(
+            best_val > 200,
+            "expected strong peak in 15 kHz bin, got {best_val}"
+        );
+        assert!(
+            best_val > min_val + 120,
+            "expected dynamic range between tone and noise floor"
+        );
+        let expected_row =
+            ((22_050.0 - 15_000.0) / (22_050.0 - 10_000.0) * zoom.height as f32) as usize;
+        assert!(
+            best_row.abs_diff(expected_row) <= 4,
+            "peak row {best_row} far from expected {expected_row}"
+        );
     }
 }

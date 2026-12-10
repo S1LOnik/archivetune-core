@@ -13,6 +13,7 @@ pub mod cache_crypto;
 pub mod cue_pls_parser;
 pub mod dsp_filters;
 pub mod embedded_lyrics;
+pub mod flac_remux;
 pub mod http_range_sync;
 pub mod lyrics_align;
 pub mod lyrics_export_lrc;
@@ -30,13 +31,29 @@ pub mod ttml_parser;
 pub mod unified_history;
 pub mod waveform_peaks;
 
-pub use embedded_lyrics::extract_embedded_lyrics;
+pub use audio_tags::{
+    FlacMetadataWriteSpec, MetadataError, RichAudioMetadata, read_audio_metadata_bytes,
+    read_audio_metadata_file, write_flac_metadata_bytes, write_flac_metadata_file,
+};
+pub use embedded_lyrics::{
+    EmbeddedLyricsBreakdown, extract_embedded_lyrics, extract_embedded_lyrics_breakdown,
+};
+pub use flac_remux::{
+    DecodedPcmMono, FlacIntegrityResult, FlacRemuxResult, RemuxError, decode_audio_bytes_to_mono,
+    remux_fmp4_to_flac, remux_fmp4_to_flac_bytes, verify_flac_integrity,
+    verify_flac_integrity_bytes,
+};
 pub use lyrics_align::{LyricIntervalMs, LyricsAlignResult, align_lyrics_to_audio};
 pub use planner::{
     AutoMixAnalysisRaw, AutoMixPlanRaw, AutoMixPreferredStyle, AutoMixStyleRaw, plan_automix,
     plan_automix_with_style,
 };
-pub use spectrum::{Spectrum, SpectrumError};
+pub use spectrum::{
+    AcousticAuditReport, AuditError, SpectrogramData, SpectrogramRange, Spectrum, SpectrumError,
+    VERDICT_HIGH_QUALITY_LOSSY, VERDICT_SUSPECTED_TRANSCODE, VERDICT_TRUE_LOSSLESS,
+    VERDICT_UPSCALED_LOSSY, analyze_acoustic_samples, audit_audio_bytes, audit_audio_file,
+    build_spectrogram_from_bytes, build_spectrogram_from_file, build_spectrogram_from_samples,
+};
 pub use tempo::{TempoEstimate, estimate_tempo};
 pub use track_matching::{
     DURATION_TOLERANCE_MS, MIN_MATCH_SCORE, best_match_index, duration_matches,

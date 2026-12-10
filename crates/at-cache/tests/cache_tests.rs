@@ -30,7 +30,9 @@ fn merge_stats_events_is_idempotent_and_respects_lww() {
     let mut store = CacheStore::open_in_memory().expect("in-memory sqlite");
 
     let ev1 = make_event("ev-1", 60_000, 1_000, "desktop-1");
-    let r1 = store.merge_stats_events(&[ev1.clone()]).expect("first merge");
+    let r1 = store
+        .merge_stats_events(&[ev1.clone()])
+        .expect("first merge");
     assert_eq!(r1.accepted_count, 1);
     assert_eq!(r1.updated_count, 0);
     assert_eq!(r1.skipped_count, 0);
@@ -65,7 +67,9 @@ fn merge_stats_events_is_idempotent_and_respects_lww() {
 fn peer_cursors_and_lru_eviction_respect_pinned_objects() {
     let mut store = CacheStore::open_in_memory().expect("in-memory sqlite");
 
-    store.set_peer_cursor("rpi-1", 1_700_000_123_000).expect("set cursor");
+    store
+        .set_peer_cursor("rpi-1", 1_700_000_123_000)
+        .expect("set cursor");
     assert_eq!(
         store.get_peer_cursor("rpi-1").expect("get cursor"),
         1_700_000_123_000

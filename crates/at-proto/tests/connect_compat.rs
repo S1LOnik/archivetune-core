@@ -230,8 +230,9 @@ fn parse_connect_pairing_input_handles_uri_and_json() {
     assert_eq!(parsed_uri.port, 27481);
     assert_eq!(parsed_uri.pin, "123456");
 
-    let parsed_json = parse_connect_pairing_input(r#"{"host":"100.64.0.9","port":27481,"pin":"654321"}"#)
-        .expect("valid JSON pairing input");
+    let parsed_json =
+        parse_connect_pairing_input(r#"{"host":"100.64.0.9","port":27481,"pin":"654321"}"#)
+            .expect("valid JSON pairing input");
     assert_eq!(parsed_json.host, "100.64.0.9");
     assert_eq!(parsed_json.port, 27481);
     assert_eq!(parsed_json.pin, "654321");
@@ -243,10 +244,16 @@ fn parse_connect_pairing_input_handles_uri_and_json() {
 fn compute_effective_position_advances_only_when_playing() {
     let playing = sample_state(true, 10_000, 50_000);
     // now_local_ms = 55_000, offset = 1_000 => server_now = 56_000 => elapsed = 6_000 => 16_000
-    assert_eq!(compute_effective_position_ms(&playing, 55_000, 1_000), 16_000);
+    assert_eq!(
+        compute_effective_position_ms(&playing, 55_000, 1_000),
+        16_000
+    );
 
     let paused = sample_state(false, 10_000, 50_000);
-    assert_eq!(compute_effective_position_ms(&paused, 55_000, 1_000), 10_000);
+    assert_eq!(
+        compute_effective_position_ms(&paused, 55_000, 1_000),
+        10_000
+    );
 }
 
 #[test]

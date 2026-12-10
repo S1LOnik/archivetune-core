@@ -94,16 +94,27 @@ fn device_registry_register_verify_revoke_and_persist() {
     assert!(!rec.revoked);
     assert_eq!(rec.device_id, "android-pixel");
 
-    assert!(reg.verify_key("android-pixel", &kp.public_key, 1_700_000_001_000).is_ok());
+    assert!(
+        reg.verify_key("android-pixel", &kp.public_key, 1_700_000_001_000)
+            .is_ok()
+    );
     assert!(reg.verify_by_public_key(&kp.public_key).is_some());
     assert_eq!(reg.list_active().len(), 1);
 
     let json = reg.to_json().expect("serialize registry");
     let mut restored = DeviceRegistry::from_json(&json).expect("deserialize registry");
-    assert!(restored.verify_key("android-pixel", &kp.public_key, 1_700_000_002_000).is_ok());
+    assert!(
+        restored
+            .verify_key("android-pixel", &kp.public_key, 1_700_000_002_000)
+            .is_ok()
+    );
 
     assert!(restored.revoke_device("android-pixel"));
-    assert!(restored.verify_key("android-pixel", &kp.public_key, 1_700_000_003_000).is_err());
+    assert!(
+        restored
+            .verify_key("android-pixel", &kp.public_key, 1_700_000_003_000)
+            .is_err()
+    );
     assert!(restored.verify_by_public_key(&kp.public_key).is_none());
     assert!(restored.list_active().is_empty());
 }

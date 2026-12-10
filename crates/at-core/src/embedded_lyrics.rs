@@ -114,6 +114,266 @@ pub fn parse_id3_from_file_bytes(bytes: &[u8]) -> Option<String> {
     parse_id3_lyrics(&frame_bytes, major_version)
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EmbeddedLyricsBreakdown {
+    pub has_synced: bool,
+    pub has_plain: bool,
+    pub synced_lyrics: Option<String>,
+    pub plain_lyrics: Option<String>,
+}
+
+fn contains_lrc_timestamps(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('[') {
+            return false;
+        }
+        let Some(end) = trimmed.find(']') else {
+            return false;
+        };
+        let inner = &trimmed[1..end];
+        let Some((min_str, sec_str)) = inner.split_once(':') else {
+            return false;
+        };
+        !min_str.is_empty()
+            && min_str.bytes().all(|b| b.is_ascii_digit())
+            && sec_str
+                .split('.')
+                .next()
+                .map(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .unwrap_or(false)
+    })
+}
+
+fn finalize_lyrics_breakdown(
+    mut synced: Option<String>,
+    mut plain: Option<String>,
+) -> EmbeddedLyricsBreakdown {
+    if synced.is_none()
+        && let Some(ref text) = plain
+        && contains_lrc_timestamps(text)
+    {
+        synced = Some(text.clone());
+        // Keep plain intact only if distinct non-LRC text was present; for dual SYNCED+UNSYNCED both remain.
+    }
+    let has_synced = synced
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_plain = plain
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !has_synced {
+        synced = None;
+    }
+    if !has_plain {
+        plain = None;
+    }
+    EmbeddedLyricsBreakdown {
+        has_synced,
+        has_plain,
+        synced_lyrics: synced,
+        plain_lyrics: plain,
+    }
+}
+
+/// Extract separate synced & plain lyrics streams from audio container bytes.
+pub fn extract_embedded_lyrics_breakdown(
+    bytes: &[u8],
+    extension: Option<&str>,
+    mime_type: Option<&str>,
+) -> EmbeddedLyricsBreakdown {
+    if bytes.is_empty() {
+        return EmbeddedLyricsBreakdown::default();
+    }
+
+    if let Some(bd) = parse_id3_lyrics_breakdown_from_file(bytes)
+        && (bd.has_synced || bd.has_plain)
+    {
+        return bd;
+    }
+
+    let ext = extension.unwrap_or("").to_ascii_lowercase();
+    let mime = mime_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    if is_flac(&ext, &mime) || bytes.starts_with(FLAC_MARKER) {
+        let bd = parse_flac_lyrics_breakdown(bytes);
+        if bd.has_synced || bd.has_plain {
+            return bd;
+        }
+    }
+
+    if is_ogg(&ext, &mime) || bytes.starts_with(b"OggS") {
+        let bd = parse_vorbis_comment_lyrics_breakdown(bytes);
+        if bd.has_synced || bd.has_plain {
+            return bd;
+        }
+    }
+
+    if let Some(mp4) = parse_mp4_lyrics(bytes) {
+        return finalize_lyrics_breakdown(None, Some(mp4));
+    }
+
+    let vorbis = parse_vorbis_comment_lyrics_breakdown(bytes);
+    if vorbis.has_synced || vorbis.has_plain {
+        return vorbis;
+    }
+
+    let flac = parse_flac_lyrics_breakdown(bytes);
+    if flac.has_synced || flac.has_plain {
+        return flac;
+    }
+
+    EmbeddedLyricsBreakdown::default()
+}
+
+fn parse_id3_lyrics_breakdown_from_file(bytes: &[u8]) -> Option<EmbeddedLyricsBreakdown> {
+    if bytes.len() < 10 || !bytes.starts_with(ID3_HEADER) {
+        return None;
+    }
+    let major_version = bytes[3];
+    if !(2..=4).contains(&major_version) {
+        return None;
+    }
+    let tag_size = read_synchsafe_int(bytes, 6)? as usize;
+    if tag_size == 0 {
+        return None;
+    }
+    let available_tag = if bytes.len() >= 10 + tag_size {
+        &bytes[10..10 + tag_size]
+    } else {
+        &bytes[10..]
+    };
+    let frame_bytes = if (bytes[5] & 0x80) != 0 {
+        remove_id3_unsynchronization(available_tag)
+    } else {
+        available_tag.to_vec()
+    };
+
+    let mut offset = 0usize;
+    let mut synced = None;
+    let mut plain = None;
+    while offset < frame_bytes.len() {
+        let (id, frame_size, payload_offset) = read_id3_frame(&frame_bytes, offset, major_version)?;
+        if frame_size == 0 || payload_offset + frame_size > frame_bytes.len() {
+            break;
+        }
+        let payload = &frame_bytes[payload_offset..payload_offset + frame_size];
+        match id.as_str() {
+            "USLT" | "ULT" => {
+                if let Some(text) = decode_unsynchronized_lyrics_frame(payload) {
+                    plain = Some(text);
+                }
+            }
+            "SYLT" | "SLT" => {
+                if let Some(text) = decode_synchronized_lyrics_frame(payload) {
+                    synced = Some(text);
+                }
+            }
+            _ => {}
+        }
+        offset = payload_offset + frame_size;
+    }
+    Some(finalize_lyrics_breakdown(synced, plain))
+}
+
+fn parse_vorbis_comment_lyrics_breakdown(bytes: &[u8]) -> EmbeddedLyricsBreakdown {
+    if let Some(opus_idx) = find_subsequence(bytes, OPUS_TAGS_MARKER) {
+        let bd = parse_vorbis_comments_breakdown(bytes, opus_idx + OPUS_TAGS_MARKER.len());
+        if bd.has_synced || bd.has_plain {
+            return bd;
+        }
+    }
+    if let Some(vorbis_idx) = find_subsequence(bytes, VORBIS_COMMENT_MARKER) {
+        return parse_vorbis_comments_breakdown(bytes, vorbis_idx + VORBIS_COMMENT_MARKER.len());
+    }
+    EmbeddedLyricsBreakdown::default()
+}
+
+pub(crate) fn parse_vorbis_comments_breakdown(
+    bytes: &[u8],
+    offset: usize,
+) -> EmbeddedLyricsBreakdown {
+    let mut cursor = offset;
+    let Some(vendor_len) = read_le_u32(bytes, cursor) else {
+        return EmbeddedLyricsBreakdown::default();
+    };
+    cursor += 4 + vendor_len as usize;
+    if cursor + 4 > bytes.len() {
+        return EmbeddedLyricsBreakdown::default();
+    }
+    let comment_count = (read_le_u32(bytes, cursor).unwrap_or(0) as usize).min(MAX_VORBIS_COMMENTS);
+    cursor += 4;
+    let mut plain = None;
+    let mut synced = None;
+    for _ in 0..comment_count {
+        let Some(length) = read_le_u32(bytes, cursor) else {
+            break;
+        };
+        let length = length as usize;
+        cursor += 4;
+        if cursor + length > bytes.len() {
+            break;
+        }
+        let comment = String::from_utf8_lossy(&bytes[cursor..cursor + length]);
+        cursor += length;
+        let Some((k, v)) = comment.split_once('=') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_uppercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "SYNCEDLYRICS" | "SYNCLYRICS" => synced = Some(val.to_string()),
+            "LYRICS" => {
+                if contains_lrc_timestamps(val) && synced.is_none() {
+                    synced = Some(val.to_string());
+                } else {
+                    plain = Some(val.to_string());
+                }
+            }
+            "UNSYNCEDLYRICS" | "UNSYNCED LYRICS" => plain = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    finalize_lyrics_breakdown(synced, plain)
+}
+
+fn parse_flac_lyrics_breakdown(bytes: &[u8]) -> EmbeddedLyricsBreakdown {
+    if bytes.len() < 4 || !bytes.starts_with(FLAC_MARKER) {
+        return EmbeddedLyricsBreakdown::default();
+    }
+    let mut cursor = 4usize;
+    let mut is_last = false;
+    while !is_last && cursor + 4 <= bytes.len() {
+        let header = bytes[cursor];
+        is_last = (header & 0x80) != 0;
+        let block_type = header & 0x7F;
+        let Some(length) = read_uint24(bytes, cursor + 1) else {
+            break;
+        };
+        let length = length as usize;
+        cursor += 4;
+        if cursor + length > bytes.len() {
+            break;
+        }
+        if block_type == FLAC_VORBIS_COMMENT_BLOCK_TYPE {
+            return parse_vorbis_comments_breakdown(bytes, cursor);
+        }
+        cursor += length;
+    }
+    EmbeddedLyricsBreakdown::default()
+}
+
 pub fn parse_id3_lyrics(bytes: &[u8], major_version: u8) -> Option<String> {
     let mut offset = 0;
     let mut synced_lyrics: Option<String> = None;

@@ -393,7 +393,8 @@ pub fn align_lyrics_to_audio(
         while off <= offset_bound_ms {
             let (raw_score, pearson) = evaluate_candidate(&stats, &sorted_intervals, rc, off);
             // Tiny tie-breaker toward center_ratio and smaller offset magnitude.
-            let prior = 0.002 * (rc - center_ratio).powi(2) + 0.0005 * ((off as f64) / 10000.0).powi(2);
+            let prior =
+                0.002 * (rc - center_ratio).powi(2) + 0.0005 * ((off as f64) / 10000.0).powi(2);
             let score = raw_score - prior;
             coarse_scores.push(raw_score);
             top_peaks.push((score, rc, off, pearson));
@@ -438,7 +439,8 @@ pub fn align_lyrics_to_audio(
             let mut oo = o0;
             while oo <= o1 {
                 let (raw_score, pearson) = evaluate_candidate(&stats, &sorted_intervals, rr, oo);
-                let prior = 0.002 * (rr - center_ratio).powi(2) + 0.0005 * ((oo as f64) / 10000.0).powi(2);
+                let prior =
+                    0.002 * (rr - center_ratio).powi(2) + 0.0005 * ((oo as f64) / 10000.0).powi(2);
                 medium_best.push((raw_score - prior, rr, oo, pearson));
                 oo += 25;
             }
@@ -454,7 +456,7 @@ pub fn align_lyrics_to_audio(
     let mut best_ratio = center_ratio;
     let mut best_offset = 0_i32;
 
-    for &( _, mr, moff, _) in medium_best.iter().take(2) {
+    for &(_, mr, moff, _) in medium_best.iter().take(2) {
         let r0 = (mr - 0.004).max(MIN_TEMPO_RATIO);
         let r1 = (mr + 0.004).min(MAX_TEMPO_RATIO);
         let o0 = (moff - 50).max(-offset_bound_ms);
@@ -465,7 +467,8 @@ pub fn align_lyrics_to_audio(
             let mut oo = o0;
             while oo <= o1 {
                 let (raw_score, pearson) = evaluate_candidate(&stats, &sorted_intervals, rr, oo);
-                let prior = 0.002 * (rr - center_ratio).powi(2) + 0.0005 * ((oo as f64) / 10000.0).powi(2);
+                let prior =
+                    0.002 * (rr - center_ratio).powi(2) + 0.0005 * ((oo as f64) / 10000.0).powi(2);
                 let score = raw_score - prior;
                 if score > best_score {
                     best_score = score;
@@ -486,7 +489,8 @@ pub fn align_lyrics_to_audio(
     let confidence = if best_pearson <= 0.05 {
         0.0
     } else {
-        (0.65 * best_pearson.clamp(0.0, 1.0) + 0.35 * (margin / 0.35).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        (0.65 * best_pearson.clamp(0.0, 1.0) + 0.35 * (margin / 0.35).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0)
     };
 
     // Snap negligible deviation when confidence is meaningful and ratio is virtually 1.0x
@@ -532,7 +536,8 @@ mod tests {
                 continue;
             }
             let s_idx = ((start_audio_ms.max(0.0) / 1000.0) * sample_rate as f64) as usize;
-            let e_idx = (((end_audio_ms.min(track_duration_ms as f64)) / 1000.0) * sample_rate as f64)
+            let e_idx = (((end_audio_ms.min(track_duration_ms as f64)) / 1000.0)
+                * sample_rate as f64)
                 .min(total_samples as f64) as usize;
             for i in s_idx..e_idx {
                 let t = i as f64 / sample_rate as f64;
@@ -593,8 +598,16 @@ mod tests {
             "expected offset_ms near -1500, got {:?}",
             res
         );
-        assert!(res.confidence >= 0.70, "expected high confidence, got {:?}", res);
-        assert!(elapsed.as_millis() < 250, "expected < 250ms execution, took {:?}", elapsed);
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:?}",
+            res
+        );
+        assert!(
+            elapsed.as_millis() < 250,
+            "expected < 250ms execution, took {:?}",
+            elapsed
+        );
     }
 
     #[test]
@@ -614,7 +627,11 @@ mod tests {
             "expected offset_ms near +1500, got {:?}",
             res
         );
-        assert!(res.confidence >= 0.70, "expected high confidence, got {:?}", res);
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:?}",
+            res
+        );
     }
 
     #[test]
@@ -635,7 +652,11 @@ mod tests {
             "expected offset_ms near 400, got {:?}",
             res
         );
-        assert!(res.confidence >= 0.70, "expected high confidence, got {:?}", res);
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:?}",
+            res
+        );
     }
 
     #[test]
@@ -655,7 +676,11 @@ mod tests {
             "expected offset_ms near 0, got {:?}",
             res
         );
-        assert!(res.confidence >= 0.70, "expected high confidence, got {:?}", res);
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:?}",
+            res
+        );
     }
 
     #[test]
