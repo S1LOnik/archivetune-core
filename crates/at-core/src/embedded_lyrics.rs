@@ -9,13 +9,13 @@ pub const OPUS_TAGS_MARKER: &[u8; 8] = b"OpusTags";
 pub const VORBIS_COMMENT_MARKER: &[u8; 7] = &[0x03, b'v', b'o', b'r', b'b', b'i', b's'];
 pub const MP4_LYRICS_BOX_BYTES: &[u8; 4] = &[0xA9, b'l', b'y', b'r'];
 
-const MAX_VORBIS_COMMENTS: usize = 512;
 const FLAC_VORBIS_COMMENT_BLOCK_TYPE: u8 = 4;
 const ID3_ENCODING_ISO_8859_1: u8 = 0;
 const ID3_ENCODING_UTF16: u8 = 1;
 const ID3_ENCODING_UTF16_BE: u8 = 2;
 const ID3_ENCODING_UTF8: u8 = 3;
 const ID3_TIMESTAMP_MILLISECONDS: u8 = 2;
+#[cfg(test)]
 const MP4_HEADER_SIZE: usize = 8;
 const MP4_DATA_HEADER_SIZE: usize = 8;
 
@@ -301,29 +301,13 @@ pub(crate) fn parse_vorbis_comments_breakdown(
     bytes: &[u8],
     offset: usize,
 ) -> EmbeddedLyricsBreakdown {
-    let mut cursor = offset;
-    let Some(vendor_len) = read_le_u32(bytes, cursor) else {
+    let Some(comments) = vorbis_comments(bytes, offset) else {
         return EmbeddedLyricsBreakdown::default();
     };
-    cursor += 4 + vendor_len as usize;
-    if cursor + 4 > bytes.len() {
-        return EmbeddedLyricsBreakdown::default();
-    }
-    let comment_count = (read_le_u32(bytes, cursor).unwrap_or(0) as usize).min(MAX_VORBIS_COMMENTS);
-    cursor += 4;
     let mut plain = None;
     let mut synced = None;
-    for _ in 0..comment_count {
-        let Some(length) = read_le_u32(bytes, cursor) else {
-            break;
-        };
-        let length = length as usize;
-        cursor += 4;
-        if cursor + length > bytes.len() {
-            break;
-        }
-        let comment = String::from_utf8_lossy(&bytes[cursor..cursor + length]);
-        cursor += length;
+    for comment in comments {
+        let comment = String::from_utf8_lossy(comment);
         let Some((k, v)) = comment.split_once('=') else {
             continue;
         };
@@ -367,7 +351,7 @@ fn parse_flac_lyrics_breakdown(bytes: &[u8]) -> EmbeddedLyricsBreakdown {
             break;
         }
         if block_type == FLAC_VORBIS_COMMENT_BLOCK_TYPE {
-            return parse_vorbis_comments_breakdown(bytes, cursor);
+            return parse_vorbis_comments_breakdown(&bytes[cursor..cursor + length], 0);
         }
         cursor += length;
     }
@@ -619,31 +603,11 @@ pub fn parse_vorbis_comment_lyrics(bytes: &[u8]) -> Option<String> {
 }
 
 pub fn parse_vorbis_comments(bytes: &[u8], offset: usize) -> Option<String> {
-    let mut cursor = offset;
-    let vendor_length = read_le_u32(bytes, cursor)? as usize;
-    cursor += 4 + vendor_length;
-    if cursor + 4 > bytes.len() {
-        return None;
-    }
-
-    let comment_count = (read_le_u32(bytes, cursor)? as usize).min(MAX_VORBIS_COMMENTS);
-    cursor += 4;
-
     let mut unsynced_lyrics: Option<String> = None;
     let mut synced_lyrics: Option<String> = None;
 
-    for _ in 0..comment_count {
-        let length = match read_le_u32(bytes, cursor) {
-            Some(l) => l as usize,
-            None => break,
-        };
-        cursor += 4;
-        if cursor + length > bytes.len() {
-            break;
-        }
-
-        let comment = String::from_utf8_lossy(&bytes[cursor..cursor + length]);
-        cursor += length;
+    for comment in vorbis_comments(bytes, offset)? {
+        let comment = String::from_utf8_lossy(comment);
 
         let (key, value) = match comment.split_once('=') {
             Some((k, v)) => (k.to_ascii_uppercase(), v.trim()),
@@ -666,6 +630,23 @@ pub fn parse_vorbis_comments(bytes: &[u8], offset: usize) -> Option<String> {
     }
 
     synced_lyrics.or(unsynced_lyrics)
+}
+
+pub(crate) fn vorbis_comments(bytes: &[u8], offset: usize) -> Option<impl Iterator<Item = &[u8]>> {
+    let bytes = bytes.get(offset..)?;
+    let vendor_len = read_le_u32(bytes, 0)? as usize;
+    let bytes = bytes.get(4..)?.get(vendor_len..)?;
+    let count = read_le_u32(bytes, 0)? as usize;
+    let mut entries = bytes.get(4..)?;
+    Some(
+        std::iter::from_fn(move || {
+            let len = read_le_u32(entries, 0)? as usize;
+            let (entry, rest) = entries.get(4..)?.split_at_checked(len)?;
+            entries = rest;
+            Some(entry)
+        })
+        .take(count),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -692,7 +673,7 @@ pub fn parse_flac_lyrics(bytes: &[u8]) -> Option<String> {
         }
 
         if block_type == FLAC_VORBIS_COMMENT_BLOCK_TYPE {
-            return parse_vorbis_comments(bytes, cursor);
+            return parse_vorbis_comments(&bytes[cursor..cursor + length], 0);
         }
 
         cursor += length;
@@ -706,90 +687,41 @@ pub fn parse_flac_lyrics(bytes: &[u8]) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 pub fn parse_mp4_lyrics(bytes: &[u8]) -> Option<String> {
-    parse_mp4_boxes(bytes, 0, bytes.len())
+    parse_mp4_boxes(bytes, 0)
 }
 
-fn parse_mp4_boxes(bytes: &[u8], start: usize, end: usize) -> Option<String> {
-    let mut cursor = start;
-    while cursor + MP4_HEADER_SIZE <= end {
-        let (box_size, header_size, box_type) = match read_mp4_header(bytes, cursor, end) {
-            Some(h) => h,
-            None => break,
-        };
-
-        if box_size < header_size || cursor + box_size > end {
-            break;
-        }
-
-        let payload_offset = cursor + header_size;
-        let _payload_size = box_size - header_size;
-
-        match &box_type {
-            b"meta" => {
-                // meta box has 4 bytes of flags/version before child boxes
-                let child_start = (payload_offset + 4).min(cursor + box_size);
-                if let Some(lyrics) = parse_mp4_boxes(bytes, child_start, cursor + box_size) {
-                    return Some(lyrics);
-                }
-            }
-            b"moov" | b"udta" | b"ilst" => {
-                if let Some(lyrics) = parse_mp4_boxes(bytes, payload_offset, cursor + box_size) {
-                    return Some(lyrics);
-                }
-            }
-            t if t == MP4_LYRICS_BOX_BYTES => {
-                if let Some(lyrics) = parse_mp4_data_item(&bytes[payload_offset..cursor + box_size])
-                {
-                    return Some(lyrics);
-                }
-            }
-            _ => {}
-        }
-
-        cursor += box_size;
-    }
-
-    None
-}
-
-fn read_mp4_header(bytes: &[u8], offset: usize, end: usize) -> Option<(usize, usize, [u8; 4])> {
-    if offset + MP4_HEADER_SIZE > end {
+fn parse_mp4_boxes(bytes: &[u8], depth: usize) -> Option<String> {
+    if depth > 12 {
         return None;
     }
-    let small_size = read_int(bytes, offset)? as u32 as usize;
-    let mut box_type = [0u8; 4];
-    box_type.copy_from_slice(&bytes[offset + 4..offset + 8]);
-
-    if small_size == 1 {
-        // Extended 64-bit size
-        if offset + 16 > end {
-            return None;
+    let mut cursor = 0;
+    while let Some((atom, next)) = crate::flac_remux::read_mp4_box(bytes, cursor, bytes.len()) {
+        let lyrics = match &atom.box_type {
+            b"meta" => atom
+                .payload
+                .get(4..)
+                .and_then(|body| parse_mp4_boxes(body, depth + 1)),
+            b"moov" | b"udta" | b"ilst" => parse_mp4_boxes(atom.payload, depth + 1),
+            t if t == MP4_LYRICS_BOX_BYTES => parse_mp4_data_item(atom.payload),
+            _ => None,
+        };
+        if lyrics.is_some() {
+            return lyrics;
         }
-        let ext_size = read_u64(bytes, offset + 8)? as usize;
-        Some((ext_size, 16, box_type))
-    } else if small_size == 0 {
-        // Box extends to EOF
-        Some((end - offset, MP4_HEADER_SIZE, box_type))
-    } else {
-        Some((small_size, MP4_HEADER_SIZE, box_type))
+        cursor = next;
     }
+    None
 }
 
 fn parse_mp4_data_item(bytes: &[u8]) -> Option<String> {
     let mut offset = 0;
-    while offset + MP4_HEADER_SIZE <= bytes.len() {
-        let size = (read_int(bytes, offset)? as u32) as usize;
-        if size < MP4_HEADER_SIZE || offset + size > bytes.len() {
-            return None;
+    while let Some((atom, next)) = crate::flac_remux::read_mp4_box(bytes, offset, bytes.len()) {
+        if &atom.box_type == b"data"
+            && let Some(payload) = atom.payload.get(MP4_DATA_HEADER_SIZE..)
+        {
+            return decode_mp4_payload(payload);
         }
-        if &bytes[offset + 4..offset + 8] == b"data" {
-            let payload_offset = offset + MP4_HEADER_SIZE + MP4_DATA_HEADER_SIZE;
-            if payload_offset <= offset + size {
-                let payload = &bytes[payload_offset..offset + size];
-                return decode_mp4_payload(payload);
-            }
-        }
-        offset += size;
+        offset = next;
     }
     None
 }
@@ -878,15 +810,6 @@ fn read_int(bytes: &[u8], offset: usize) -> Option<i32> {
         bytes[offset + 2],
         bytes[offset + 3],
     ]))
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
-    if offset + 8 > bytes.len() {
-        return None;
-    }
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(&bytes[offset..offset + 8]);
-    Some(u64::from_be_bytes(arr))
 }
 
 fn read_uint24(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -1104,5 +1027,49 @@ mod tests {
             extract_embedded_lyrics(b"\x00\x00\x00\x20moov", None, None),
             None
         );
+    }
+
+    #[test]
+    fn vorbis_lengths_cannot_read_into_following_flac_blocks() {
+        let payload = b"\0\0\0\0\x01\0\0\0\x0b\0\0\0LYRICS=line";
+        assert_eq!(parse_vorbis_comments(payload, 0).as_deref(), Some("line"));
+        assert_eq!(parse_vorbis_comments(payload, usize::MAX), None);
+        for end in 0..payload.len() {
+            assert_eq!(parse_vorbis_comments(&payload[..end], 0), None);
+        }
+        let mut flac = b"fLaC\x84\0\0\x0c".to_vec();
+        flac.extend_from_slice(payload);
+        assert_eq!(parse_flac_lyrics(&flac), None);
+        assert!(parse_flac_lyrics_breakdown(&flac).plain_lyrics.is_none());
+    }
+
+    #[test]
+    fn finds_lyrics_in_extended_and_end_of_file_mp4_atoms() {
+        let text = b"Beyond an atom header";
+        let mut item = Vec::new();
+        item.extend_from_slice(&((16 + text.len()) as u32).to_be_bytes());
+        item.extend_from_slice(b"data\0\0\0\x01\0\0\0\0");
+        item.extend_from_slice(text);
+        let mut lyrics = ((8 + item.len()) as u32).to_be_bytes().to_vec();
+        lyrics.extend_from_slice(MP4_LYRICS_BOX_BYTES);
+        lyrics.extend_from_slice(&item);
+        let mut movie = b"\0\0\0\0moov\0\0\0\x01ilst".to_vec();
+        movie.extend_from_slice(&((16 + lyrics.len()) as u64).to_be_bytes());
+        movie.extend_from_slice(&lyrics);
+        assert_eq!(
+            parse_mp4_lyrics(&movie).as_deref(),
+            Some("Beyond an atom header")
+        );
+        for end in 0..movie.len() {
+            assert_eq!(parse_mp4_lyrics(&movie[..end]), None);
+        }
+
+        for _ in 0..32 {
+            let mut parent = ((8 + movie.len()) as u32).to_be_bytes().to_vec();
+            parent.extend_from_slice(b"moov");
+            parent.extend_from_slice(&movie);
+            movie = parent;
+        }
+        assert_eq!(parse_mp4_lyrics(&movie), None);
     }
 }

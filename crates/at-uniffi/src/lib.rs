@@ -390,7 +390,8 @@ impl From<at_core::RemuxError> for AtCoreError {
 pub enum SpectrogramRange {
     /// Full spectrum from 0 Hz up to Nyquist (`sample_rate / 2`).
     Full,
-    /// High-frequency inspection zoom from 10 kHz up to `min(22.05 kHz, Nyquist)`.
+    /// High-frequency inspection through `min(22.05 kHz, Nyquist)`, starting at
+    /// 10 kHz when Nyquist exceeds 10 kHz and at half of Nyquist otherwise.
     Zoom,
 }
 
@@ -674,6 +675,7 @@ pub fn audit_audio_file(path: String) -> Result<AcousticAuditResult, AtCoreError
     Ok(report.into())
 }
 
+/// Generate a spectrogram with up to 8192 pixels per axis and 16 MiB of pixels.
 #[uniffi::export]
 pub fn generate_spectrogram(
     path: String,
@@ -685,6 +687,7 @@ pub fn generate_spectrogram(
     Ok(spec.into())
 }
 
+/// Generate a spectrogram from nonempty mono PCM with a positive sample rate.
 #[uniffi::export]
 pub fn generate_spectrogram_from_pcm(
     samples: Vec<f32>,
@@ -732,4 +735,38 @@ pub fn remux_fmp4_to_flac(
 pub fn verify_flac_integrity(path: String) -> Result<FlacIntegrityResult, AtCoreError> {
     let res = at_core::verify_flac_integrity(Path::new(&path))?;
     Ok(res.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spectrogram_entry_points_return_typed_errors_for_invalid_input() {
+        assert!(matches!(
+            generate_spectrogram(String::new(), u32::MAX, u32::MAX, SpectrogramRange::Full),
+            Err(AtCoreError::InvalidInput { .. })
+        ));
+        for (samples, rate) in [
+            (Vec::new(), 44_100),
+            (vec![0.0], 0),
+            (vec![f32::NAN], 44_100),
+        ] {
+            assert!(matches!(
+                generate_spectrogram_from_pcm(samples, rate, 3, 5, SpectrogramRange::Zoom),
+                Err(AtCoreError::InvalidInput { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn pcm_spectrogram_keeps_row_major_shape_and_zoom_range_at_ffi_boundary() {
+        let spec =
+            generate_spectrogram_from_pcm(vec![0.0; 441], 44_100, 3, 5, SpectrogramRange::Zoom)
+                .unwrap();
+        assert_eq!((spec.width, spec.height), (3, 5));
+        assert_eq!((spec.min_freq_hz, spec.max_freq_hz), (10_000.0, 22_050.0));
+        assert_eq!(spec.layout, "row-major-top-to-bottom-high-to-low");
+        assert_eq!(spec.pixels, vec![0; 15]);
+    }
 }

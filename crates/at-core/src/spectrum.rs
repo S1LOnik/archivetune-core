@@ -175,6 +175,9 @@ pub const VERDICT_HIGH_QUALITY_LOSSY: &str = "HIGH_QUALITY_LOSSY";
 const AUDIT_FFT_SIZE: usize = 4096;
 const AUDIT_HOP_SIZE: usize = 2048;
 const MAX_AUDIT_WINDOWS: usize = 48;
+const MAX_SPECTROGRAM_AXIS: u32 = 8192;
+const MAX_SPECTROGRAM_PIXELS: u64 = 16 * 1024 * 1024;
+const AUDIT_NOISE_FLOOR_DB: f32 = -96.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpectrogramRange {
@@ -265,11 +268,28 @@ fn select_window_offsets(total_samples: usize, fft_size: usize, max_windows: usi
     }
     (0..max_windows)
         .map(|idx| {
-            let num = idx * last_start;
+            let num = idx as u128 * last_start as u128;
             let den = max_windows.saturating_sub(1).max(1);
-            num / den
+            (num / den as u128) as usize
         })
         .collect()
+}
+
+fn validate_pcm(samples: &[f32], sample_rate: u32) -> Result<(), AuditError> {
+    if sample_rate == 0 || samples.is_empty() {
+        return Err(AuditError::InvalidInput(
+            "samples must be non-empty with sample_rate > 0".into(),
+        ));
+    }
+    if samples
+        .iter()
+        .any(|sample| sample.abs() > f32::MAX / AUDIT_FFT_SIZE as f32 || !sample.is_finite())
+    {
+        return Err(AuditError::InvalidInput(
+            "PCM sample is outside the FFT input range".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn compute_averaged_db_spectrum(
@@ -277,11 +297,7 @@ fn compute_averaged_db_spectrum(
     sample_rate: u32,
     fft_size: usize,
 ) -> Result<(Vec<f32>, f32), AuditError> {
-    if sample_rate == 0 || samples.is_empty() {
-        return Err(AuditError::InvalidInput(
-            "samples must be non-empty with sample_rate > 0".into(),
-        ));
-    }
+    validate_pcm(samples, sample_rate)?;
     let mut planner = RealFftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(fft_size);
     let window = hann_window(fft_size);
@@ -301,10 +317,10 @@ fn compute_averaged_db_spectrum(
         }
         fft.process_with_scratch(&mut input_buf, &mut spectrum_buf, &mut scratch)
             .map_err(|e| AuditError::Decode(format!("fft failed: {e}")))?;
-        let norm_scale = 2.0 / window_sum;
+        let norm_scale = 2.0 / f64::from(window_sum);
         for (i, c) in spectrum_buf.iter().enumerate() {
-            let mag = c.norm() * norm_scale;
-            power_accum[i] += (mag as f64) * (mag as f64);
+            let mag = f64::from(c.re).hypot(f64::from(c.im)) * norm_scale;
+            power_accum[i] += mag * mag;
         }
     }
 
@@ -333,9 +349,14 @@ pub fn analyze_acoustic_samples(
 ) -> Result<AcousticAuditReport, AuditError> {
     let nyquist_hz = sample_rate as f32 * 0.5;
     let (db_bins, max_db) = compute_averaged_db_spectrum(samples, sample_rate, AUDIT_FFT_SIZE)?;
+    if max_db < AUDIT_NOISE_FLOOR_DB {
+        return Err(AuditError::InvalidInput(
+            "PCM has no signal above the audit noise floor".into(),
+        ));
+    }
     let bin_count = db_bins.len();
     let freq_step = sample_rate as f32 / AUDIT_FFT_SIZE as f32;
-    let threshold_db = (max_db - 42.0).max(-96.0);
+    let threshold_db = (max_db - 42.0).max(AUDIT_NOISE_FLOOR_DB);
 
     // Highest bin sustaining meaningful spectral energy above noise floor / -42 dB threshold.
     let mut cutoff_bin = 0usize;
@@ -473,15 +494,16 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
             let upper_codec = meta.codec.to_ascii_uppercase();
             let is_lossy_container = matches!(
                 upper_codec.as_str(),
-                "OPUS" | "VORBIS" | "AAC" | "MP3" | "MPEG" | "ALAC"
-            ) || matches!(
-                meta.container.as_str(),
-                "Opus/OGG" | "Ogg Vorbis" | "M4A/AAC" | "MP3"
+                "OPUS" | "VORBIS" | "AAC" | "MP3" | "MPEG"
             );
             if !is_lossy_container {
                 return Err(AuditError::Decode(decode_err.to_string()));
             }
-            let sample_rate = meta.sample_rate.max(44_100);
+            let sample_rate = if meta.sample_rate == 0 {
+                44_100
+            } else {
+                meta.sample_rate
+            };
             let nyquist_hz = sample_rate as f32 * 0.5;
             let bitrate = meta.average_bitrate_kbps;
             let is_hq_lossy = (upper_codec == "OPUS" && (bitrate == 0 || bitrate >= 128))
@@ -542,6 +564,7 @@ pub fn audit_audio_file(path: &Path) -> Result<AcousticAuditReport, AuditError> 
 ///
 /// Row `0` is `max_freq_hz` (top) down to `row = height - 1` = `min_freq_hz` (bottom).
 /// Columns sweep monotonically from time `0` to `duration_ms`.
+/// Each axis is limited to 8192 pixels, with at most 16 MiB of total pixel data.
 pub fn build_spectrogram_from_samples(
     samples: &[f32],
     sample_rate: u32,
@@ -549,11 +572,8 @@ pub fn build_spectrogram_from_samples(
     height: u32,
     range: SpectrogramRange,
 ) -> Result<SpectrogramData, AuditError> {
-    if width == 0 || height == 0 || sample_rate == 0 || samples.is_empty() {
-        return Err(AuditError::InvalidInput(
-            "width, height, sample_rate, and samples must all be non-zero".into(),
-        ));
-    }
+    validate_spectrogram_dimensions(width, height)?;
+    validate_pcm(samples, sample_rate)?;
     let w = width as usize;
     let h = height as usize;
     let nyquist = sample_rate as f32 * 0.5;
@@ -561,7 +581,11 @@ pub fn build_spectrogram_from_samples(
         SpectrogramRange::Full => (0.0, nyquist),
         SpectrogramRange::Zoom => {
             let high = nyquist.min(22_050.0);
-            let low = 10_000.0f32.min(high * 0.5);
+            let low = if high > 10_000.0 {
+                10_000.0
+            } else {
+                high * 0.5
+            };
             (low, high)
         }
     };
@@ -583,7 +607,7 @@ pub fn build_spectrogram_from_samples(
     let mut scratch = fft.make_scratch_vec();
 
     // Map each pixel row `[0..h)` cleanly onto overlapping `[start_bin..=end_bin]` ranges.
-    let freq_span = (max_freq_hz - min_freq_hz).max(1.0);
+    let freq_span = max_freq_hz - min_freq_hz;
     let mut row_bin_ranges = Vec::with_capacity(h);
     for row in 0..h {
         let top_frac = 1.0 - (row as f32 / h as f32);
@@ -604,7 +628,7 @@ pub fn build_spectrogram_from_samples(
         let start = if w <= 1 {
             0
         } else {
-            (col * max_start) / (w - 1)
+            (col as u128 * max_start as u128 / (w - 1) as u128) as usize
         };
         input_buf.fill(0.0);
         let avail = (samples.len().saturating_sub(start)).min(fft_size);
@@ -617,7 +641,7 @@ pub fn build_spectrogram_from_samples(
         for (row, &(b_low, b_high)) in row_bin_ranges.iter().enumerate() {
             let mut peak_mag = 0.0f32;
             for c in &spectrum_buf[b_low..=b_high] {
-                let mag = c.norm() * norm_scale;
+                let mag = (c.re * norm_scale).hypot(c.im * norm_scale);
                 if mag > peak_mag {
                     peak_mag = mag;
                 }
@@ -628,7 +652,8 @@ pub fn build_spectrogram_from_samples(
         }
     }
 
-    let duration_ms = ((samples.len() as u128 * 1000) / sample_rate as u128) as u64;
+    let duration_ms =
+        u64::try_from(samples.len() as u128 * 1000 / u128::from(sample_rate)).unwrap_or(u64::MAX);
     Ok(SpectrogramData {
         width,
         height,
@@ -642,6 +667,20 @@ pub fn build_spectrogram_from_samples(
     })
 }
 
+fn validate_spectrogram_dimensions(width: u32, height: u32) -> Result<(), AuditError> {
+    if width == 0
+        || height == 0
+        || width > MAX_SPECTROGRAM_AXIS
+        || height > MAX_SPECTROGRAM_AXIS
+        || u64::from(width) * u64::from(height) > MAX_SPECTROGRAM_PIXELS
+    {
+        return Err(AuditError::InvalidInput(
+            "spectrogram dimensions exceed the supported bounds".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Build a 2D spectrogram from encoded lossless audio bytes (Native FLAC / fMP4-FLAC / WAV).
 pub fn build_spectrogram_from_bytes(
     bytes: &[u8],
@@ -649,6 +688,7 @@ pub fn build_spectrogram_from_bytes(
     height: u32,
     range: SpectrogramRange,
 ) -> Result<SpectrogramData, AuditError> {
+    validate_spectrogram_dimensions(width, height)?;
     let pcm = crate::flac_remux::decode_audio_bytes_to_mono(bytes)
         .map_err(|e| AuditError::Decode(e.to_string()))?;
     build_spectrogram_from_samples(&pcm.samples, pcm.sample_rate, width, height, range)
@@ -661,6 +701,7 @@ pub fn build_spectrogram_from_file(
     height: u32,
     range: SpectrogramRange,
 ) -> Result<SpectrogramData, AuditError> {
+    validate_spectrogram_dimensions(width, height)?;
     let bytes = fs::read(path)
         .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?;
     build_spectrogram_from_bytes(&bytes, width, height, range)
@@ -669,6 +710,7 @@ pub fn build_spectrogram_from_file(
 #[cfg(test)]
 mod audit_and_spectrogram_tests {
     use super::*;
+    use crate::flac_remux::test_helpers::build_native_flac_from_i16;
 
     fn synth_sine_mix(sample_rate: u32, seconds: f32, freqs_amps: &[(f32, f32)]) -> Vec<f32> {
         let len = (sample_rate as f32 * seconds) as usize;
@@ -681,6 +723,15 @@ mod audit_and_spectrogram_tests {
                     .sum::<f32>()
             })
             .collect()
+    }
+
+    fn audit_flac(samples: &[f32]) -> AcousticAuditReport {
+        let pcm: Vec<_> = samples
+            .iter()
+            .map(|&sample| (sample * 32_767.0) as i16)
+            .collect();
+        let flac = build_native_flac_from_i16(&pcm, 44_100, 1024);
+        audit_audio_bytes(&flac).unwrap()
     }
 
     #[test]
@@ -696,8 +747,7 @@ mod audit_and_spectrogram_tests {
                 (21_000.0, 0.08),
             ],
         );
-        let r_lossless =
-            analyze_acoustic_samples(&lossless, 44_100, 16, 950, "FLAC", "Native FLAC").unwrap();
+        let r_lossless = audit_flac(&lossless);
         assert_eq!(r_lossless.verdict, VERDICT_TRUE_LOSSLESS);
         assert!(r_lossless.is_true_lossless);
         assert!(r_lossless.cutoff_hz >= 20_200.0);
@@ -705,18 +755,71 @@ mod audit_and_spectrogram_tests {
 
         // Ceiling around 18.5 kHz (typical 320k MP3/AAC shelf) -> UPSCALED_LOSSY
         let upscaled = synth_sine_mix(44_100, 1.5, &[(440.0, 0.4), (18_500.0, 0.1)]);
-        let r_upscaled =
-            analyze_acoustic_samples(&upscaled, 44_100, 16, 920, "FLAC", "Native FLAC").unwrap();
+        let r_upscaled = audit_flac(&upscaled);
         assert_eq!(r_upscaled.verdict, VERDICT_UPSCALED_LOSSY);
         assert!(!r_upscaled.is_true_lossless);
 
         // Low-pass cutoff at 14 kHz (e.g. 128k transcode) -> SUSPECTED_TRANSCODE
         let transcode = synth_sine_mix(44_100, 1.5, &[(440.0, 0.4), (14_000.0, 0.15)]);
-        let r_transcode =
-            analyze_acoustic_samples(&transcode, 44_100, 16, 800, "FLAC", "Native FLAC").unwrap();
+        let r_transcode = audit_flac(&transcode);
         assert_eq!(r_transcode.verdict, VERDICT_SUSPECTED_TRANSCODE);
         assert!(!r_transcode.is_true_lossless);
         assert!(r_transcode.cutoff_hz < 16_200.0);
+    }
+
+    #[test]
+    fn classifies_high_bitrate_mp3_as_high_quality_lossy() {
+        for (rate_code, kbps, frame_len, verdict) in [
+            (0xe0, 320, 1044, VERDICT_HIGH_QUALITY_LOSSY),
+            (0x90, 128, 417, VERDICT_SUSPECTED_TRANSCODE),
+        ] {
+            let mut frame = vec![0; frame_len];
+            frame[..4].copy_from_slice(&[0xff, 0xfb, rate_code, 0]);
+            let report = audit_audio_bytes(&frame.repeat(3)).unwrap();
+            assert_eq!(report.verdict, verdict);
+            assert_eq!(report.codec, "MP3");
+            assert_eq!(report.bitrate_kbps, kbps);
+            assert_eq!(report.sample_rate, 44_100);
+            assert!(!report.is_true_lossless);
+        }
+        assert!(audit_audio_bytes(b"OggS\0\0").is_err());
+        assert!(audit_audio_bytes(b"fLaC\x80\0\0\x22").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_pcm_and_bounds_silent_spectrograms() {
+        for (samples, rate) in [
+            (vec![], 44_100),
+            (vec![0.1], 0),
+            (vec![f32::NAN], 44_100),
+            (vec![f32::INFINITY], 44_100),
+            (vec![f32::MAX], 44_100),
+        ] {
+            assert!(matches!(
+                build_spectrogram_from_samples(&samples, rate, 1, 1, SpectrogramRange::Full),
+                Err(AuditError::InvalidInput(_))
+            ));
+        }
+        for (width, height) in [(0, 1), (1, 0), (u32::MAX, u32::MAX), (8192, 8192)] {
+            assert!(matches!(
+                build_spectrogram_from_bytes(b"", width, height, SpectrogramRange::Zoom),
+                Err(AuditError::InvalidInput(_))
+            ));
+        }
+
+        assert!(audit_audio_bytes(&[]).is_err());
+        let empty = build_native_flac_from_i16(&[], 32_000, 64);
+        assert!(audit_audio_bytes(&empty).is_err());
+        let silence = build_native_flac_from_i16(&[0; 320], 32_000, 64);
+        assert!(matches!(
+            audit_audio_bytes(&silence),
+            Err(AuditError::InvalidInput(_))
+        ));
+        let spec = build_spectrogram_from_bytes(&silence, 7, 3, SpectrogramRange::Zoom).unwrap();
+        assert_eq!((spec.min_freq_hz, spec.max_freq_hz), (10_000.0, 16_000.0));
+        assert_eq!((spec.min_db, spec.max_db), (-100.0, 0.0));
+        assert_eq!(spec.duration_ms, 10);
+        assert_eq!(spec.pixels, vec![0; 21]);
     }
 
     #[test]
@@ -728,6 +831,7 @@ mod audit_and_spectrogram_tests {
         assert_eq!(full.width, 128);
         assert_eq!(full.height, 64);
         assert_eq!(full.pixels.len(), 128 * 64);
+        assert_eq!(full.layout, "row-major-top-to-bottom-high-to-low");
         assert_eq!(full.min_freq_hz, 0.0);
         assert!((full.max_freq_hz - 22_050.0).abs() < 1.0);
         assert!(full.duration_ms >= 990);
@@ -760,7 +864,7 @@ mod audit_and_spectrogram_tests {
             "expected strong peak in 15 kHz bin, got {best_val}"
         );
         assert!(
-            best_val > min_val + 120,
+            best_val.saturating_sub(min_val) > 120,
             "expected dynamic range between tone and noise floor"
         );
         let expected_row =

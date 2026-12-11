@@ -31,7 +31,7 @@ fn merge_stats_events_is_idempotent_and_respects_lww() {
 
     let ev1 = make_event("ev-1", 60_000, 1_000, "desktop-1");
     let r1 = store
-        .merge_stats_events(&[ev1.clone()])
+        .merge_stats_events(std::slice::from_ref(&ev1))
         .expect("first merge");
     assert_eq!(r1.accepted_count, 1);
     assert_eq!(r1.updated_count, 0);

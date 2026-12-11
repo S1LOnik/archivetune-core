@@ -112,7 +112,7 @@ fn compute_vocal_envelope(samples: &[f32], sample_rate: u32, track_duration_ms: 
 
     let hop_samples = ((sr * (ENVELOPE_HOP_MS as f64 / 1000.0)).round() as usize).max(1);
     let expected_frames = (track_duration_ms as usize / ENVELOPE_HOP_MS).max(1);
-    let raw_frames = (samples.len() + hop_samples - 1) / hop_samples;
+    let raw_frames = samples.len().div_ceil(hop_samples);
     let n_frames = raw_frames.max(expected_frames);
 
     let mut env = vec![0.0_f64; n_frames];
@@ -539,12 +539,12 @@ mod tests {
             let e_idx = (((end_audio_ms.min(track_duration_ms as f64)) / 1000.0)
                 * sample_rate as f64)
                 .min(total_samples as f64) as usize;
-            for i in s_idx..e_idx {
+            for (i, sample) in pcm.iter_mut().enumerate().take(e_idx).skip(s_idx) {
                 let t = i as f64 / sample_rate as f64;
                 let vocal = 0.45 * (2.0 * PI * 620.0 * t).sin()
                     + 0.30 * (2.0 * PI * 1350.0 * t).sin()
                     + 0.15 * (2.0 * PI * 2400.0 * t).sin();
-                pcm[i] += vocal as f32;
+                *sample += vocal as f32;
             }
         }
         pcm

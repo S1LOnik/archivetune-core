@@ -300,6 +300,7 @@ impl QueueCrdtHandle {
 }
 
 #[napi]
+#[derive(Default)]
 pub struct ClockSyncHandle {
     inner: Mutex<ClockSync>,
 }
@@ -308,9 +309,7 @@ pub struct ClockSyncHandle {
 impl ClockSyncHandle {
     #[napi(constructor)]
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(ClockSync::default()),
-        }
+        Self::default()
     }
 
     #[napi]

@@ -578,6 +578,7 @@ pub fn aggregate_unified_stats(
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)] // Fixture arguments mirror the varied event fields.
     fn make_event(
         id: &str,
         title: &str,
