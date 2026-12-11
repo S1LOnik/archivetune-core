@@ -17,7 +17,8 @@ use crate::flac_remux::{
 };
 use crate::ttml_parser::push_json_str;
 
-const MAX_FLAC_METADATA_BLOCK: usize = 0xff_ffff;
+/// Maximum payload size of a FLAC metadata block, including picture headers.
+pub const MAX_FLAC_METADATA_BLOCK: usize = 0xff_ffff;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AudioTagMetadata {
@@ -1255,7 +1256,7 @@ pub struct FlacMetadataWriteSpec {
     pub plain_lyrics: Option<String>,
     pub cover_art_bytes: Option<Vec<u8>>,
     pub cover_art_mime: Option<String>,
-    /// When `true` and `cover_art_bytes` is `None`, removes existing `PICTURE` blocks.
+    /// Remove existing `PICTURE` blocks when no nonempty replacement is supplied.
     pub clear_cover_art: bool,
     /// Preserve unrelated existing Vorbis Comments rather than replacing all comments.
     pub preserve_existing_comments: bool,
@@ -1462,8 +1463,8 @@ fn apply_extra_kv(key: &str, value: &str, extra: &mut ExtraTags) {
             }
         }
         "R128_TRACK_GAIN" => {
-            if let Ok(q78) = cleaned.parse::<f32>() {
-                let db = q78 / 256.0;
+            if let Ok(q78) = cleaned.parse::<i16>() {
+                let db = f32::from(q78) / 256.0;
                 extra.integrated_lufs.get_or_insert(-23.0 - db);
                 extra.rg_track_gain.get_or_insert(format!("{db:+.2} dB"));
             }
@@ -1897,6 +1898,10 @@ pub fn write_flac_metadata_bytes<'a>(
     let mut blocks: Vec<(u8, Cow<'_, [u8]>)> = vec![(0, Cow::Borrowed(&data[8..42]))];
     let mut merged_comments = Vec::new();
     let mut pictures = Vec::new();
+    let replacement_cover = spec
+        .cover_art_bytes
+        .as_deref()
+        .filter(|img| !img.is_empty());
     for (block_type, payload) in parsed.other_blocks {
         match block_type {
             1 => {}
@@ -1908,7 +1913,7 @@ pub fn write_flac_metadata_bytes<'a>(
                 }
             }
             6 => {
-                if !spec.clear_cover_art && spec.cover_art_bytes.is_none() {
+                if !spec.clear_cover_art && replacement_cover.is_none() {
                     pictures.push(Cow::Borrowed(payload));
                 }
             }
@@ -1970,11 +1975,7 @@ pub fn write_flac_metadata_bytes<'a>(
         4,
         Cow::Owned(build_vorbis_comment_payload(&merged_comments)?),
     ));
-    if let Some(img) = spec
-        .cover_art_bytes
-        .as_deref()
-        .filter(|img| !img.is_empty())
-    {
+    if let Some(img) = replacement_cover {
         pictures.push(Cow::Owned(build_flac_picture_payload(
             img,
             spec.cover_art_mime.as_deref(),
@@ -2107,6 +2108,20 @@ mod round_trip_tests {
             Some("First synced line\nSecond line")
         );
 
+        let empty_cover = FlacMetadataWriteSpec {
+            cover_art_bytes: Some(Vec::new()),
+            preserve_existing_comments: true,
+            ..Default::default()
+        };
+        let retained = write_flac_metadata_bytes(&updated, &empty_cover).unwrap();
+        let retained_tags = parse_audio_tags(&retained).unwrap();
+        let start = retained_tags.artwork_offset.unwrap();
+        let len = retained_tags.artwork_len.unwrap();
+        assert_eq!(
+            &retained[start..start + len],
+            spec.cover_art_bytes.as_deref().unwrap()
+        );
+
         let edit = FlacMetadataWriteSpec {
             title: Some("New title".into()),
             synced_lyrics: Some(String::new()),
@@ -2131,6 +2146,40 @@ mod round_trip_tests {
         assert_eq!(rich.plain_lyrics.as_deref(), spec.plain_lyrics.as_deref());
         assert!(!rich.has_synced_lyrics);
         assert!(!rich.has_cover_art);
+    }
+
+    #[test]
+    fn malformed_comments_do_not_hide_unicode_tags_or_valid_r128_gain() {
+        let original = test_helpers::build_native_flac_from_i16(&[123; 64], 44_100, 64);
+        let tags: &[&[u8]] = &[
+            b"TITLE=\xff",
+            b"no delimiter",
+            "title=夜の歌 🎶".as_bytes(),
+            "SYNCEDLYRICS=[00:01.00]夜の歌".as_bytes(),
+            "UNSYNCEDLYRICS=夜の歌".as_bytes(),
+            b"R128_TRACK_GAIN=NaN",
+            b"R128_TRACK_GAIN=32768",
+            b"R128_TRACK_GAIN=-256",
+        ];
+        let mut comments = Vec::new();
+        comments.extend_from_slice(&0u32.to_le_bytes());
+        comments.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+        for tag in tags {
+            comments.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+            comments.extend_from_slice(tag);
+        }
+        let frames_offset = parse_native_flac_headers(&original).unwrap().frames_offset;
+        let mut tagged = original[..frames_offset].to_vec();
+        tagged[4] &= 0x7f;
+        write_flac_block(&mut tagged, 4, true, &comments);
+        tagged.extend_from_slice(&original[frames_offset..]);
+
+        let rich = read_audio_metadata_bytes(&tagged, Some("flac"));
+        assert_eq!(rich.title.as_deref(), Some("夜の歌 🎶"));
+        assert_eq!(rich.synced_lyrics.as_deref(), Some("[00:01.00]夜の歌"));
+        assert_eq!(rich.plain_lyrics.as_deref(), Some("夜の歌"));
+        assert_eq!(rich.replaygain_track_gain.as_deref(), Some("-1.00 dB"));
+        assert_eq!(rich.integrated_lufs, Some(-22.0));
     }
 
     #[test]

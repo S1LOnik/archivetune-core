@@ -204,7 +204,11 @@ impl SvfFilterProcessor {
             }
             self.frame_cursor = self.frame_cursor.wrapping_add(1);
             for (ch, sample_ref) in frame.iter_mut().enumerate() {
-                let mut sample = *sample_ref;
+                let mut sample = if sample_ref.is_finite() {
+                    *sample_ref
+                } else {
+                    0.0
+                };
                 if low_active {
                     sample = self.low_pass_sample(ch, sample);
                 }
@@ -258,8 +262,8 @@ pub fn smooth_curve(curve: &[f32], span: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; len];
     let mut acc = 0.0f32;
     let mut count = 0usize;
-    let init_end = span.min(len - 1);
-    for &v in &curve[..=init_end] {
+    let span = span.min(len - 1);
+    for &v in &curve[..=span] {
         acc += v;
         count += 1;
     }
@@ -455,9 +459,9 @@ pub fn downmix_i16_to_mono(interleaved: &[i16], channels: usize, out: &mut Vec<f
     let scale = 1.0 / (32768.0 * (channels as f32));
     out.reserve(interleaved.len() / channels);
     for frame in interleaved.chunks_exact(channels) {
-        let mut sum: i32 = 0;
+        let mut sum = 0i64;
         for &s in frame {
-            sum += s as i32;
+            sum += i64::from(s);
         }
         out.push((sum as f32) * scale);
     }
@@ -511,23 +515,29 @@ pub fn soft_clip_in_place(samples: &mut [f32], threshold: f32) {
 }
 
 /// Catmull-Rom cubic resampler for mono float buffers.
+/// Returns an empty buffer for invalid input or output over 64 Mi samples.
 pub fn resample_cubic_mono(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    const MAX_OUTPUT_SAMPLES: usize = 64 * 1024 * 1024;
     if input.is_empty() || src_rate == 0 || dst_rate == 0 {
         return Vec::new();
-    }
-    if src_rate == dst_rate {
-        return input.to_vec();
     }
     let ratio = (src_rate as f64) / (dst_rate as f64);
     let out_len = (((input.len() as f64) * (dst_rate as f64)) / (src_rate as f64)).round() as usize;
     let out_len = out_len.max(1);
+    let mut out = Vec::new();
+    if out_len > MAX_OUTPUT_SAMPLES || out.try_reserve_exact(out_len).is_err() {
+        return out;
+    }
+    if src_rate == dst_rate {
+        out.extend_from_slice(input);
+        return out;
+    }
     let last_idx = (input.len() - 1) as isize;
     let sample_at = |idx: isize| -> f32 {
         let clamped = idx.clamp(0, last_idx) as usize;
         input[clamped]
     };
 
-    let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
         let pos = (i as f64) * ratio;
         let base = pos.floor() as isize;
@@ -673,5 +683,24 @@ mod tests {
         for v in out {
             assert!((v - 0.25).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn dsp_helpers_handle_extreme_sizes_and_nonfinite_filter_input() {
+        assert_eq!(smooth_curve(&[1.0, 2.0, 3.0], usize::MAX), [2.0; 3]);
+        let mut mono = Vec::new();
+        downmix_i16_to_mono(&vec![i16::MIN; 65_537], 65_537, &mut mono);
+        assert_eq!(mono, [-1.0]);
+        assert!(resample_cubic_mono(&[0.0], 1, u32::MAX).is_empty());
+
+        let mut actual = SvfFilterProcessor::new(1, 48_000).unwrap();
+        let mut expected = SvfFilterProcessor::new(1, 48_000).unwrap();
+        actual.set_cutoffs(OPEN_HZ, 220.0);
+        expected.set_cutoffs(OPEN_HZ, 220.0);
+        let mut samples = [f32::NAN, 1.0, f32::INFINITY, 0.25];
+        let mut finite = [0.0, 1.0, 0.0, 0.25];
+        assert!(actual.process_f32_in_place(&mut samples));
+        assert!(expected.process_f32_in_place(&mut finite));
+        assert_eq!(samples, finite);
     }
 }

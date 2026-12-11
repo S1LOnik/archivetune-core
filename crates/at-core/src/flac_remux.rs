@@ -991,11 +991,23 @@ fn validate_total_samples(info: &FlacStreamInfo, total: u64) -> Result<(), Remux
     Ok(())
 }
 
+const MAX_MONO_SAMPLES: usize = 64 * 1024 * 1024;
+
+fn check_mono_sample_count(count: u64) -> Result<(), RemuxError> {
+    if count > MAX_MONO_SAMPLES as u64 {
+        return Err(RemuxError::InvalidInput(
+            "Decoded mono PCM exceeds the 64 Mi sample limit".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn decode_flac_frames_to_mono<'a>(
     stream_info: &FlacStreamInfo,
     buffers: impl IntoIterator<Item = &'a [u8]>,
     one_frame_per_buffer: bool,
 ) -> Result<DecodedPcmMono, RemuxError> {
+    check_mono_sample_count(stream_info.total_samples)?;
     let mut mono = Vec::new();
     let scale = 1.0f32 / ((1i64 << (stream_info.bits_per_sample.saturating_sub(1))) as f32);
     for frames_bytes in buffers {
@@ -1014,12 +1026,19 @@ fn decode_flac_frames_to_mono<'a>(
                 ));
             }
             let n = header.block_size as usize;
-            if stream_info.total_samples != 0
-                && mono.len() as u64 + u64::from(header.block_size) > stream_info.total_samples
-            {
+            let new_len = mono.len() + n;
+            check_mono_sample_count(new_len as u64)?;
+            if stream_info.total_samples != 0 && new_len as u64 > stream_info.total_samples {
                 return Err(RemuxError::CorruptContainer(
                     "Decoded FLAC exceeds the STREAMINFO sample count".into(),
                 ));
+            }
+            if new_len > mono.capacity() {
+                let capacity = (mono.capacity() * 2).max(new_len).min(MAX_MONO_SAMPLES);
+                mono.try_reserve_exact(capacity - mono.len())
+                    .map_err(|err| {
+                        RemuxError::Decode(format!("Cannot allocate mono PCM: {err}"))
+                    })?;
             }
             let ch_count = ch_samples.len().max(1) as f32;
             for i in 0..n {
@@ -1112,7 +1131,10 @@ pub(crate) fn decode_wav_bytes_to_mono(bytes: &[u8]) -> Result<DecodedPcmMono, R
         ));
     }
     let frame_count = data.len() / frame_stride;
-    let mut mono = Vec::with_capacity(frame_count);
+    check_mono_sample_count(frame_count as u64)?;
+    let mut mono = Vec::new();
+    mono.try_reserve_exact(frame_count)
+        .map_err(|err| RemuxError::Decode(format!("Cannot allocate mono PCM: {err}")))?;
 
     for f in 0..frame_count {
         let mut sum = 0.0f64;
@@ -1177,6 +1199,7 @@ pub(crate) fn decode_wav_bytes_to_mono(bytes: &[u8]) -> Result<DecodedPcmMono, R
 }
 
 /// Decode supported lossless container bytes (`Native FLAC`, `fMP4/DASH FLAC`, or `WAV`) to mono `f32` PCM.
+/// The decoded output is bounded to 64 Mi samples.
 pub fn decode_audio_bytes_to_mono(bytes: &[u8]) -> Result<DecodedPcmMono, RemuxError> {
     if bytes.starts_with(b"fLaC") {
         let parsed = parse_native_flac_headers(bytes)?;
@@ -1287,7 +1310,7 @@ pub(crate) fn detect_mp4_container_label(bytes: &[u8]) -> String {
         } else if &bx.box_type == b"moof" || &bx.box_type == b"sidx" || &bx.box_type == b"styp" {
             has_moof_or_sidx = true;
         } else if &bx.box_type == b"moov" {
-            has_flac_entry |= find_flac_dfla_in_moov(bx.payload).is_some();
+            has_flac_entry |= matches!(find_flac_dfla_in_moov(bx.payload), Ok(Some(_)));
         }
         cursor = next;
     }
@@ -1321,18 +1344,59 @@ fn parse_dfla_payload(payload: &[u8]) -> Option<DflaMetadata<'_>> {
     })
 }
 
-fn find_dfla_in_stsd(stsd_payload: &[u8]) -> Option<DflaMetadata<'_>> {
-    let entry_count = read_be_u32(stsd_payload, 4)? as usize;
-    let entries = read_mp4_boxes(stsd_payload.get(8..)?)?;
+fn corrupt_mp4(message: &str) -> RemuxError {
+    RemuxError::CorruptContainer(message.into())
+}
+
+fn find_dfla_in_stsd(stsd_payload: &[u8]) -> Result<Option<DflaMetadata<'_>>, RemuxError> {
+    let entry_count = read_be_u32(stsd_payload, 4)
+        .ok_or_else(|| corrupt_mp4("Truncated MP4 sample description"))?
+        as usize;
+    let entries = read_mp4_boxes(&stsd_payload[8..])
+        .ok_or_else(|| corrupt_mp4("Invalid MP4 sample description entries"))?;
     if entry_count != entries.len() {
-        return None;
+        return Err(corrupt_mp4("Incorrect MP4 sample description entry count"));
     }
-    let entry = entries.iter().find(|entry| &entry.box_type == b"fLaC")?;
-    let children = read_mp4_boxes(entry.payload.get(28..)?)?;
-    let child = children
+    let Some(entry) = entries.iter().find(|entry| &entry.box_type == b"fLaC") else {
+        return Ok(None);
+    };
+    let children = entry
+        .payload
+        .get(28..)
+        .and_then(read_mp4_boxes)
+        .ok_or_else(|| corrupt_mp4("Invalid fLaC sample entry"))?;
+    let mut configs = children
         .iter()
-        .find(|child| matches!(&child.box_type, b"dfLa" | b"dfla"))?;
-    parse_dfla_payload(child.payload)
+        .filter(|child| matches!(&child.box_type, b"dfLa" | b"dfla"));
+    let config = configs
+        .next()
+        .ok_or_else(|| corrupt_mp4("fLaC sample entry is missing dfLa metadata"))?;
+    if configs.next().is_some() {
+        return Err(corrupt_mp4("fLaC sample entry has duplicate dfLa metadata"));
+    }
+    let dfla = parse_dfla_payload(config.payload)
+        .ok_or_else(|| corrupt_mp4("Invalid dfLa metadata or FLAC STREAMINFO"))?;
+    let info = &dfla.stream_info;
+    let channels = u16::from_be_bytes([entry.payload[16], entry.payload[17]]);
+    let bits = u16::from_be_bytes([entry.payload[18], entry.payload[19]]);
+    let rate_field = read_be_u32(entry.payload, 24).expect("validated fLaC entry length");
+    let rate = rate_field >> 16;
+    // The 16.16 field cannot represent higher rates exactly. ISO FLAC allows
+    // an integer divisor of the actual rate, or 65535 as a fallback.
+    let valid_rate = rate_field & 0xFFFF == 0
+        && rate != 0
+        && (rate == info.sample_rate
+            || (info.sample_rate > u32::from(u16::MAX)
+                && (rate == u32::from(u16::MAX) || info.sample_rate.is_multiple_of(rate))));
+    if !valid_rate
+        || u32::from(channels) != info.channels
+        || u32::from(bits) != info.bits_per_sample
+    {
+        return Err(corrupt_mp4(
+            "fLaC sample rate, channel count, or bit depth disagrees with STREAMINFO",
+        ));
+    }
+    Ok(Some(dfla))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1433,85 +1497,110 @@ fn parse_stsc(payload: &[u8]) -> Option<Vec<(u32, u32)>> {
     Some(out)
 }
 
-fn find_flac_dfla_in_moov(moov_payload: &[u8]) -> Option<MoovTrackFlac<'_>> {
-    let children = read_mp4_boxes(moov_payload)?;
+fn find_flac_dfla_in_moov(moov_payload: &[u8]) -> Result<Option<MoovTrackFlac<'_>>, RemuxError> {
+    let children =
+        read_mp4_boxes(moov_payload).ok_or_else(|| corrupt_mp4("Invalid MP4 moov box"))?;
     for trak in children.iter().filter(|bx| &bx.box_type == b"trak") {
-        let track_children = read_mp4_boxes(trak.payload)?;
+        let track_children =
+            read_mp4_boxes(trak.payload).ok_or_else(|| corrupt_mp4("Invalid MP4 trak box"))?;
         let Some(mdia) = track_children.iter().find(|bx| &bx.box_type == b"mdia") else {
             continue;
         };
-        let Some(minf) = read_mp4_boxes(mdia.payload)?
+        let Some(minf) = read_mp4_boxes(mdia.payload)
+            .ok_or_else(|| corrupt_mp4("Invalid MP4 mdia box"))?
             .into_iter()
             .find(|bx| &bx.box_type == b"minf")
         else {
             continue;
         };
-        let Some(stbl) = read_mp4_boxes(minf.payload)?
+        let Some(stbl) = read_mp4_boxes(minf.payload)
+            .ok_or_else(|| corrupt_mp4("Invalid MP4 minf box"))?
             .into_iter()
             .find(|bx| &bx.box_type == b"stbl")
         else {
             continue;
         };
-        let tables = read_mp4_boxes(stbl.payload)?;
-        let Some(dfla) = tables
-            .iter()
-            .find(|bx| &bx.box_type == b"stsd")
-            .and_then(|stsd| find_dfla_in_stsd(stsd.payload))
-        else {
+        let tables =
+            read_mp4_boxes(stbl.payload).ok_or_else(|| corrupt_mp4("Invalid MP4 stbl box"))?;
+        let Some(stsd) = tables.iter().find(|bx| &bx.box_type == b"stsd") else {
+            continue;
+        };
+        let Some(dfla) = find_dfla_in_stsd(stsd.payload)? else {
             continue;
         };
 
-        let tkhd = track_children.iter().find(|bx| &bx.box_type == b"tkhd")?;
-        let track_id = match tkhd.payload.first()? {
-            0 => read_be_u32(tkhd.payload, 12)?,
-            1 => read_be_u32(tkhd.payload, 20)?,
-            _ => return None,
-        };
-        if track_id == 0 {
-            return None;
+        let tkhd = track_children
+            .iter()
+            .find(|bx| &bx.box_type == b"tkhd")
+            .ok_or_else(|| corrupt_mp4("FLAC track is missing its MP4 track header"))?;
+        let track_id = match tkhd.payload.first() {
+            Some(0) => read_be_u32(tkhd.payload, 12),
+            Some(1) => read_be_u32(tkhd.payload, 20),
+            _ => None,
         }
+        .filter(|&id| id != 0)
+        .ok_or_else(|| corrupt_mp4("Invalid FLAC track ID in MP4 track header"))?;
         let mut non_frag = NonFragmentedTables::default();
         for table in tables {
             match &table.box_type {
-                b"stsz" => non_frag.sample_sizes = parse_stsz(table.payload)?,
-                b"stco" => non_frag.chunk_offsets = parse_stco(table.payload)?,
-                b"co64" => non_frag.chunk_offsets = parse_co64(table.payload)?,
-                b"stsc" => non_frag.stsc = parse_stsc(table.payload)?,
+                b"stsz" => {
+                    non_frag.sample_sizes = parse_stsz(table.payload)
+                        .ok_or_else(|| corrupt_mp4("Invalid MP4 stsz box"))?
+                }
+                b"stco" => {
+                    non_frag.chunk_offsets = parse_stco(table.payload)
+                        .ok_or_else(|| corrupt_mp4("Invalid MP4 stco box"))?
+                }
+                b"co64" => {
+                    non_frag.chunk_offsets = parse_co64(table.payload)
+                        .ok_or_else(|| corrupt_mp4("Invalid MP4 co64 box"))?
+                }
+                b"stsc" => {
+                    non_frag.stsc = parse_stsc(table.payload)
+                        .ok_or_else(|| corrupt_mp4("Invalid MP4 stsc box"))?
+                }
                 _ => {}
             }
         }
 
         let mut trex_default_size = 0;
         if let Some(mvex) = children.iter().find(|bx| &bx.box_type == b"mvex") {
-            for trex in read_mp4_boxes(mvex.payload)?
+            for trex in read_mp4_boxes(mvex.payload)
+                .ok_or_else(|| corrupt_mp4("Invalid MP4 mvex box"))?
                 .into_iter()
                 .filter(|bx| &bx.box_type == b"trex")
             {
-                if read_be_u32(trex.payload, 4)? == track_id {
-                    if trex.payload.len() != 24 {
-                        return None;
-                    }
-                    trex_default_size = read_be_u32(trex.payload, 16)?;
+                if trex.payload.len() != 24 {
+                    return Err(corrupt_mp4("Invalid track defaults in MP4 trex box"));
+                }
+                if read_be_u32(trex.payload, 4) == Some(track_id) {
+                    trex_default_size = read_be_u32(trex.payload, 16).unwrap();
                     break;
                 }
             }
         }
 
-        return Some(MoovTrackFlac {
+        return Ok(Some(MoovTrackFlac {
             track_id,
             dfla,
             trex_default_size,
             non_frag: (non_frag.sample_sizes.count != 0).then_some(non_frag),
-        });
+        }));
     }
-    None
+    Ok(None)
 }
 
 pub(crate) fn mp4_flac_stream_info(bytes: &[u8]) -> Option<FlacStreamInfo> {
     let mut cursor = 0;
     while let Some((bx, next)) = read_mp4_box(bytes, cursor, bytes.len()) {
         if &bx.box_type == b"moov" {
-            return Some(find_flac_dfla_in_moov(bx.payload)?.dfla.stream_info);
+            return Some(
+                find_flac_dfla_in_moov(bx.payload)
+                    .ok()
+                    .flatten()?
+                    .dfla
+                    .stream_info,
+            );
         }
         cursor = next;
     }
@@ -1628,7 +1717,7 @@ fn extract_flac_from_fmp4(bytes: &[u8]) -> Result<ExtractedFmp4Flac<'_>, RemuxEr
         .iter()
         .find(|bx| &bx.box_type == b"moov")
         .ok_or_else(|| corrupt("MP4 missing moov box"))?;
-    let trk = find_flac_dfla_in_moov(moov.payload).ok_or_else(|| {
+    let trk = find_flac_dfla_in_moov(moov.payload)?.ok_or_else(|| {
         RemuxError::UnsupportedFormat(
             "MP4 lacks a valid fLaC sample entry with dfLa metadata".into(),
         )
@@ -2394,6 +2483,46 @@ mod tests {
         *corrupt_frame.last_mut().unwrap() ^= 1;
         assert!(remux_fmp4_to_flac_bytes(&corrupt_frame).is_err());
         assert!(decode_audio_bytes_to_mono(&corrupt_frame).is_err());
+    }
+
+    #[test]
+    fn rejects_inconsistent_flac_sample_entry_and_bounds_mono_output() {
+        let input = build_synthetic_fmp4_flac(&[1024; 64], 44_100, 64);
+        let entry = input.windows(4).position(|part| part == b"fLaC").unwrap();
+        let dfla = input.windows(4).position(|part| part == b"dfla").unwrap();
+        for (offset, value) in [
+            (entry + 21, 0), // zero channels
+            (entry + 21, 9), // too many channels
+            (entry + 21, 2), // disagrees with STREAMINFO
+            (entry + 23, 24),
+            (entry + 28, 0), // changes the sample rate
+            (entry + 31, 1), // invalid fractional sample rate
+            (dfla + 4, 1),   // unsupported full box version
+        ] {
+            let mut malformed = input.clone();
+            malformed[offset] = value;
+            assert!(
+                matches!(
+                    remux_fmp4_to_flac_bytes(&malformed),
+                    Err(RemuxError::CorruptContainer(_))
+                ),
+                "accepted mutation at {offset}"
+            );
+            assert!(matches!(
+                decode_audio_bytes_to_mono(&malformed),
+                Err(RemuxError::CorruptContainer(_))
+            ));
+        }
+
+        assert!(check_mono_sample_count(MAX_MONO_SAMPLES as u64).is_ok());
+        let mut info = parse_native_flac_headers(&build_native_flac_from_i16(&[1; 64], 44_100, 64))
+            .unwrap()
+            .stream_info;
+        info.total_samples = MAX_MONO_SAMPLES as u64 + 1;
+        assert!(matches!(
+            decode_flac_frames_to_mono(&info, std::iter::empty(), false),
+            Err(RemuxError::InvalidInput(_))
+        ));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use std::f64::consts::PI;
 pub const MIN_TEMPO_RATIO: f64 = 0.65;
 pub const MAX_TEMPO_RATIO: f64 = 1.60;
 const ENVELOPE_HOP_MS: usize = 20; // 50 Hz vocal activity curve
+const MAX_ENVELOPE_FRAMES: usize = 3_600_000 / ENVELOPE_HOP_MS;
 const BANDPASS_LOW_HZ: f64 = 300.0;
 const BANDPASS_HIGH_HZ: f64 = 3400.0;
 const BOUNDARY_WINDOW_FRAMES: usize = 10; // 200 ms on each side of line edge
@@ -114,12 +115,12 @@ fn compute_vocal_envelope(samples: &[f32], sample_rate: u32, track_duration_ms: 
     let expected_frames = (track_duration_ms as usize / ENVELOPE_HOP_MS).max(1);
     let raw_frames = samples.len().div_ceil(hop_samples);
     let n_frames = raw_frames.max(expected_frames);
+    if n_frames > MAX_ENVELOPE_FRAMES || samples.iter().any(|sample| !sample.is_finite()) {
+        return Vec::new();
+    }
 
     let mut env = vec![0.0_f64; n_frames];
     for (frame_idx, chunk) in samples.chunks(hop_samples).enumerate() {
-        if frame_idx >= n_frames {
-            break;
-        }
         let mut sum_sq = 0.0_f64;
         if apply_bandpass {
             for &s in chunk {
@@ -331,6 +332,7 @@ fn evaluate_candidate(
 
 /// Align lyric line intervals `[(start_ms, end_ms)]` against mono PCM samples
 /// using 300–3400 Hz vocal-envelope correlation and coarse-to-fine grid search.
+/// An envelope exceeding one hour or containing non-finite PCM yields zero confidence.
 pub fn align_lyrics_to_audio(
     samples: &[f32],
     sample_rate: u32,
@@ -338,8 +340,8 @@ pub fn align_lyrics_to_audio(
     track_duration_ms: u32,
     initial_tempo_ratio: Option<f64>,
 ) -> LyricsAlignResult {
+    let initial_tempo_ratio = initial_tempo_ratio.filter(|v| v.is_finite() && *v > 0.0);
     let center_ratio = initial_tempo_ratio
-        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(1.0)
         .clamp(MIN_TEMPO_RATIO, MAX_TEMPO_RATIO);
 
@@ -378,7 +380,7 @@ pub fn align_lyrics_to_audio(
         (MIN_TEMPO_RATIO, MAX_TEMPO_RATIO)
     };
 
-    let offset_bound_ms: i32 = ((track_duration_ms as i32) / 5).clamp(4000, 12000);
+    let offset_bound_ms = (track_duration_ms / 5).clamp(4000, 12000) as i32;
 
     // Stage 1: Coarse grid
     let coarse_ratio_step = 0.01_f64;
@@ -695,5 +697,31 @@ mod tests {
         let res_silent = align_lyrics_to_audio(&silent, 16_000, &intervals, 10_000, Some(0.85));
         assert_eq!(res_silent.tempo_ratio, 0.85);
         assert_eq!(res_silent.confidence, 0.0);
+    }
+
+    #[test]
+    fn malformed_tempo_hints_use_the_unconstrained_search() {
+        let intervals = base_lyric_intervals();
+        let duration_ms = 113_000;
+        let pcm = make_synthetic_track(1_000, duration_ms, &intervals, 1.48, 0);
+        let expected = align_lyrics_to_audio(&pcm, 1_000, &intervals, duration_ms, None);
+        assert!((expected.tempo_ratio - 1.48).abs() < 0.03, "{expected:?}");
+        for hint in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            assert_eq!(
+                align_lyrics_to_audio(&pcm, 1_000, &intervals, duration_ms, Some(hint)),
+                expected
+            );
+        }
+        for (sample, duration) in [(f32::NAN, duration_ms), (0.25, u32::MAX)] {
+            let result = align_lyrics_to_audio(&[sample; 100], 1_000, &intervals, duration, None);
+            assert_eq!(
+                result,
+                LyricsAlignResult {
+                    tempo_ratio: 1.0,
+                    offset_ms: 0,
+                    confidence: 0.0
+                }
+            );
+        }
     }
 }

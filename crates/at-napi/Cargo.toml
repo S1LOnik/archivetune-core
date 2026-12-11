@@ -17,3 +17,9 @@ hex.workspace = true
 napi.workspace = true
 napi-derive.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+at-uniffi = { path = "../at-uniffi" }
+# The Rust integration test calls both bindings without a Node host.
+napi = { workspace = true, features = ["dyn-symbols", "noop"] }
+napi-derive = { workspace = true, features = ["noop"] }

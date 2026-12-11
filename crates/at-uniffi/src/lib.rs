@@ -737,6 +737,48 @@ pub fn verify_flac_integrity(path: String) -> Result<FlacIntegrityResult, AtCore
     Ok(res.into())
 }
 
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct LyricIntervalMs {
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct LyricsAlignResult {
+    pub tempo_ratio: f64,
+    pub offset_ms: i32,
+    pub confidence: f64,
+}
+
+#[uniffi::export]
+pub fn align_lyrics_to_audio(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    intervals: Vec<LyricIntervalMs>,
+    track_duration_ms: u32,
+    initial_tempo_ratio: Option<f64>,
+) -> LyricsAlignResult {
+    let intervals: Vec<_> = intervals
+        .into_iter()
+        .map(|interval| at_core::LyricIntervalMs {
+            start_ms: interval.start_ms,
+            end_ms: interval.end_ms,
+        })
+        .collect();
+    let result = at_core::align_lyrics_to_audio(
+        &samples,
+        sample_rate,
+        &intervals,
+        track_duration_ms,
+        initial_tempo_ratio,
+    );
+    LyricsAlignResult {
+        tempo_ratio: result.tempo_ratio,
+        offset_ms: result.offset_ms,
+        confidence: result.confidence,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

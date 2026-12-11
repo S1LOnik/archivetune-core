@@ -246,6 +246,15 @@ impl fmt::Display for AuditError {
 
 impl std::error::Error for AuditError {}
 
+impl From<crate::flac_remux::RemuxError> for AuditError {
+    fn from(err: crate::flac_remux::RemuxError) -> Self {
+        match err {
+            crate::flac_remux::RemuxError::InvalidInput(msg) => Self::InvalidInput(msg),
+            err => Self::Decode(err.to_string()),
+        }
+    }
+}
+
 fn hann_window(size: usize) -> Vec<f32> {
     (0..size)
         .map(|i| 0.5 * (1.0 - (TAU * i as f32 / size as f32).cos()))
@@ -489,7 +498,7 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
                 &pcm.container,
             )
         }
-        Err(decode_err) => {
+        Err(decode_err @ crate::flac_remux::RemuxError::UnsupportedFormat(_)) => {
             let meta = crate::audio_tags::read_audio_metadata_bytes(bytes, None);
             let upper_codec = meta.codec.to_ascii_uppercase();
             let is_lossy_container = matches!(
@@ -506,16 +515,21 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
             };
             let nyquist_hz = sample_rate as f32 * 0.5;
             let bitrate = meta.average_bitrate_kbps;
-            let is_hq_lossy = (upper_codec == "OPUS" && (bitrate == 0 || bitrate >= 128))
-                || (bitrate == 0 || bitrate >= 192);
+            let bitrate_description = if bitrate == 0 {
+                "bitrate unavailable".to_string()
+            } else {
+                format!("{bitrate} kbps")
+            };
+            let is_hq_lossy =
+                bitrate == 0 || bitrate >= if upper_codec == "OPUS" { 128 } else { 192 };
             let (verdict, cutoff_hz, confidence, reason) = if is_hq_lossy {
                 (
                     VERDICT_HIGH_QUALITY_LOSSY.to_string(),
                     nyquist_hz.min(20_000.0),
-                    0.82,
+                    if bitrate == 0 { 0.45 } else { 0.82 },
                     format!(
-                        "{} stream in {} ({} kbps): genuine high-efficiency lossy distribution",
-                        meta.codec, meta.container, bitrate
+                        "{} stream in {} ({bitrate_description}). Verdict and frequency metrics are estimated from metadata.",
+                        meta.codec, meta.container
                     ),
                 )
             } else {
@@ -524,14 +538,14 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
                     15_500.0f32.min(nyquist_hz),
                     0.78,
                     format!(
-                        "Low-bitrate {} stream ({} kbps) in {}",
-                        meta.codec, bitrate, meta.container
+                        "Low-bitrate {} stream ({bitrate_description}) in {}. Verdict and frequency metrics are estimated from metadata.",
+                        meta.codec, meta.container
                     ),
                 )
             };
             let summary = format!(
-                "{verdict}: {} / {} ({} kbps)",
-                meta.container, meta.codec, bitrate
+                "{verdict}: {} / {} ({bitrate_description})",
+                meta.container, meta.codec
             );
             Ok(AcousticAuditReport {
                 verdict,
@@ -550,6 +564,7 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
                 summary,
             })
         }
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -623,6 +638,9 @@ pub fn build_spectrogram_from_samples(
 
     let mut pixels = vec![0u8; w * h];
     let max_start = samples.len().saturating_sub(fft_size);
+    let mut previous_start = None;
+    let mut bin_intensities = vec![0u8; bin_count];
+    let mut column = vec![0u8; h];
 
     for col in 0..w {
         let start = if w <= 1 {
@@ -630,25 +648,32 @@ pub fn build_spectrogram_from_samples(
         } else {
             (col as u128 * max_start as u128 / (w - 1) as u128) as usize
         };
-        input_buf.fill(0.0);
-        let avail = (samples.len().saturating_sub(start)).min(fft_size);
-        for i in 0..avail {
-            input_buf[i] = samples[start + i] * window[i];
-        }
-        fft.process_with_scratch(&mut input_buf, &mut spectrum_buf, &mut scratch)
-            .map_err(|e| AuditError::Decode(format!("spectrogram fft failed: {e}")))?;
-
-        for (row, &(b_low, b_high)) in row_bin_ranges.iter().enumerate() {
-            let mut peak_mag = 0.0f32;
-            for c in &spectrum_buf[b_low..=b_high] {
-                let mag = (c.re * norm_scale).hypot(c.im * norm_scale);
-                if mag > peak_mag {
-                    peak_mag = mag;
-                }
+        if previous_start != Some(start) {
+            previous_start = Some(start);
+            input_buf.fill(0.0);
+            let avail = (samples.len() - start).min(fft_size);
+            for i in 0..avail {
+                input_buf[i] = samples[start + i] * window[i];
             }
-            let db = 20.0 * peak_mag.max(1e-6).log10();
-            let norm = ((db - min_db) / db_span).clamp(0.0, 1.0);
-            pixels[row * w + col] = (norm * 255.0).round() as u8;
+            fft.process_with_scratch(&mut input_buf, &mut spectrum_buf, &mut scratch)
+                .map_err(|e| AuditError::Decode(format!("spectrogram fft failed: {e}")))?;
+
+            for (intensity, c) in bin_intensities.iter_mut().zip(&spectrum_buf) {
+                let mag = (c.re * norm_scale).hypot(c.im * norm_scale);
+                let db = 20.0 * mag.max(1e-6).log10();
+                let norm = ((db - min_db) / db_span).clamp(0.0, 1.0);
+                *intensity = (norm * 255.0).round() as u8;
+            }
+            for (intensity, &(b_low, b_high)) in column.iter_mut().zip(&row_bin_ranges) {
+                *intensity = bin_intensities[b_low..=b_high]
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or_default();
+            }
+        }
+        for (row, &intensity) in column.iter().enumerate() {
+            pixels[row * w + col] = intensity;
         }
     }
 
@@ -689,8 +714,7 @@ pub fn build_spectrogram_from_bytes(
     range: SpectrogramRange,
 ) -> Result<SpectrogramData, AuditError> {
     validate_spectrogram_dimensions(width, height)?;
-    let pcm = crate::flac_remux::decode_audio_bytes_to_mono(bytes)
-        .map_err(|e| AuditError::Decode(e.to_string()))?;
+    let pcm = crate::flac_remux::decode_audio_bytes_to_mono(bytes)?;
     build_spectrogram_from_samples(&pcm.samples, pcm.sample_rate, width, height, range)
 }
 
@@ -734,6 +758,16 @@ mod audit_and_spectrogram_tests {
         audit_audio_bytes(&flac).unwrap()
     }
 
+    fn assert_bounded_audit_metrics(report: &AcousticAuditReport) {
+        assert_eq!(report.nyquist_hz, report.sample_rate as f32 / 2.0);
+        assert!((0.0..=report.nyquist_hz).contains(&report.cutoff_hz));
+        assert!((0.0..=report.nyquist_hz).contains(&report.roll_off_hz));
+        assert!((0.0..=1.0).contains(&report.high_band_energy_ratio));
+        assert!((0.0..=1.0).contains(&report.confidence));
+        assert!(!report.reason.is_empty());
+        assert!(report.summary.contains(&report.verdict));
+    }
+
     #[test]
     fn audit_verdicts_distinguish_true_lossless_upscaled_and_transcode() {
         // Broadband + ultrasonic content above 20.5 kHz -> TRUE_LOSSLESS
@@ -765,6 +799,9 @@ mod audit_and_spectrogram_tests {
         assert_eq!(r_transcode.verdict, VERDICT_SUSPECTED_TRANSCODE);
         assert!(!r_transcode.is_true_lossless);
         assert!(r_transcode.cutoff_hz < 16_200.0);
+        for report in [&r_lossless, &r_upscaled, &r_transcode] {
+            assert_bounded_audit_metrics(report);
+        }
     }
 
     #[test]
@@ -781,9 +818,33 @@ mod audit_and_spectrogram_tests {
             assert_eq!(report.bitrate_kbps, kbps);
             assert_eq!(report.sample_rate, 44_100);
             assert!(!report.is_true_lossless);
+            assert_bounded_audit_metrics(&report);
+            assert!(report.reason.contains("estimated from metadata"));
         }
         assert!(audit_audio_bytes(b"OggS\0\0").is_err());
         assert!(audit_audio_bytes(b"fLaC\x80\0\0\x22").is_err());
+    }
+
+    #[test]
+    fn spectrogram_accepts_exact_pixel_cap_and_rejects_one_over() {
+        for range in [SpectrogramRange::Full, SpectrogramRange::Zoom] {
+            let spec = build_spectrogram_from_samples(&[0.0], 16_000, 8192, 2048, range)
+                .expect("exactly 16 MiB of pixels");
+            let min_hz = if range == SpectrogramRange::Full {
+                0.0
+            } else {
+                4_000.0
+            };
+            assert_eq!((spec.min_freq_hz, spec.max_freq_hz), (min_hz, 8_000.0));
+            assert_eq!(spec.pixels.len(), 16 * 1024 * 1024);
+            assert!(spec.pixels.iter().all(|&pixel| pixel == 0));
+            for (width, height) in [(8193, 1), (1, 8193), (8192, 2049)] {
+                assert!(matches!(
+                    build_spectrogram_from_samples(&[0.0], 16_000, width, height, range),
+                    Err(AuditError::InvalidInput(_))
+                ));
+            }
+        }
     }
 
     #[test]
