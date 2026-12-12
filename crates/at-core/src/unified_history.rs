@@ -114,14 +114,30 @@ pub struct HistoryPlayEvent {
     pub artist: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
-    #[serde(default, alias = "thumbnail_url", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "thumbnail_url",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub thumbnail_url: Option<String>,
-    #[serde(default, alias = "duration_ms", deserialize_with = "deserialize_u64_lenient")]
+    #[serde(
+        default,
+        alias = "duration_ms",
+        deserialize_with = "deserialize_u64_lenient"
+    )]
     pub duration_ms: u64,
-    #[serde(default, alias = "played_at_ms", deserialize_with = "deserialize_u64_lenient")]
+    #[serde(
+        default,
+        alias = "played_at_ms",
+        deserialize_with = "deserialize_u64_lenient"
+    )]
     pub played_at_ms: u64,
     pub source: HistorySource,
-    #[serde(default, alias = "device_name", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "device_name",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub device_name: Option<String>,
     #[serde(default, alias = "device_kind")]
     pub device_kind: DeviceKind,
@@ -285,7 +301,10 @@ fn items_match_for_dedup(a: &HistoryPlayEvent, b: &HistoryPlayEvent, window_ms: 
 
 /// Merges two duplicate remote items, keeping the richer entry's identity/source
 /// while backfilling any missing optional metadata from the other entry.
-fn merge_two_remote_items(existing: &HistoryPlayEvent, incoming: &HistoryPlayEvent) -> HistoryPlayEvent {
+fn merge_two_remote_items(
+    existing: &HistoryPlayEvent,
+    incoming: &HistoryPlayEvent,
+) -> HistoryPlayEvent {
     let existing_score = metadata_richness_score(existing);
     let incoming_score = metadata_richness_score(incoming);
 
@@ -327,7 +346,8 @@ pub fn merge_remote_history(
     youtube_items: &[RemoteHistoryItem],
     spotify_items: &[RemoteHistoryItem],
 ) -> Vec<RemoteHistoryItem> {
-    let mut combined: Vec<RemoteHistoryItem> = Vec::with_capacity(youtube_items.len() + spotify_items.len());
+    let mut combined: Vec<RemoteHistoryItem> =
+        Vec::with_capacity(youtube_items.len() + spotify_items.len());
     for item in youtube_items.iter().chain(spotify_items.iter()) {
         if item.title.trim().is_empty() && item.artist.trim().is_empty() {
             continue;
@@ -481,18 +501,23 @@ pub fn aggregate_unified_stats(
 
         let a_key = normalize_history_artist(&ev.artist);
         if !a_key.is_empty() {
-            let clean_artist = ARTIST_TOPIC_RE.replace(ev.artist.trim(), "").trim().to_string();
-            let a_entry = artist_map.entry(a_key.clone()).or_insert_with(|| ArtistAcc {
-                canonical_artist: a_key,
-                artist: if clean_artist.is_empty() {
-                    ev.artist.trim().to_string()
-                } else {
-                    clean_artist
-                },
-                play_count: 0,
-                total_listening_ms: 0,
-                last_played_at_ms: ev.played_at_ms,
-            });
+            let clean_artist = ARTIST_TOPIC_RE
+                .replace(ev.artist.trim(), "")
+                .trim()
+                .to_string();
+            let a_entry = artist_map
+                .entry(a_key.clone())
+                .or_insert_with(|| ArtistAcc {
+                    canonical_artist: a_key,
+                    artist: if clean_artist.is_empty() {
+                        ev.artist.trim().to_string()
+                    } else {
+                        clean_artist
+                    },
+                    play_count: 0,
+                    total_listening_ms: 0,
+                    last_played_at_ms: ev.played_at_ms,
+                });
             a_entry.play_count = a_entry.play_count.saturating_add(1);
             a_entry.total_listening_ms = a_entry.total_listening_ms.saturating_add(ev.duration_ms);
             a_entry.last_played_at_ms = a_entry.last_played_at_ms.max(ev.played_at_ms);
@@ -553,6 +578,7 @@ pub fn aggregate_unified_stats(
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)] // Fixture arguments mirror the varied event fields.
     fn make_event(
         id: &str,
         title: &str,
@@ -735,7 +761,10 @@ mod tests {
         assert_eq!(stats.remote_plays, 2);
         assert_eq!(stats.spotify_plays, 1);
         assert_eq!(stats.youtube_plays, 2); // loc-2 (youtube on phone) + yt-unique
-        assert_eq!(stats.total_listening_ms, 245_000 + 280_000 + 212_000 + 190_000);
+        assert_eq!(
+            stats.total_listening_ms,
+            245_000 + 280_000 + 212_000 + 190_000
+        );
         assert_eq!(stats.recent_plays.len(), 4);
         assert_eq!(stats.recent_plays[0].id, "yt-unique");
     }

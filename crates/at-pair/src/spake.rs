@@ -17,12 +17,7 @@ pub struct Spake2Session {
 }
 
 impl Spake2Session {
-    pub fn start(
-        role: Spake2Role,
-        pin: &str,
-        initiator_id: &str,
-        responder_id: &str,
-    ) -> Self {
+    pub fn start(role: Spake2Role, pin: &str, initiator_id: &str, responder_id: &str) -> Self {
         let password = Password::new(pin.as_bytes());
         let id_a = Identity::new(initiator_id.as_bytes());
         let id_b = Identity::new(responder_id.as_bytes());
@@ -53,7 +48,8 @@ impl Spake2Session {
 }
 
 pub fn confirm_mac(shared_key: &[u8; 32], role_label: &str, context: &[u8]) -> [u8; 32] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(shared_key).expect("HMAC accepts 32-byte key");
+    let mut mac =
+        <HmacSha256 as Mac>::new_from_slice(shared_key).expect("HMAC accepts 32-byte key");
     mac.update(b"at-pair-confirm-v1:");
     mac.update(role_label.as_bytes());
     mac.update(b":");

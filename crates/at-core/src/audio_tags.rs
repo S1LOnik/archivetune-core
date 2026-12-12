@@ -3,9 +3,22 @@
 // GPL-3.0 License | Contributors: see git history
 // Do not remove or alter this notice. - Per GPL-3.0 Section 4 & Section 5
 
+use std::borrow::Cow;
+use std::fmt;
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
+use crate::embedded_lyrics::vorbis_comments;
+use crate::flac_remux::{
+    FlacStreamInfo, mp4_flac_stream_info, parse_native_flac_headers, read_mp4_box,
+};
 use crate::ttml_parser::push_json_str;
+
+/// Maximum payload size of a FLAC metadata block, including picture headers.
+pub const MAX_FLAC_METADATA_BLOCK: usize = 0xff_ffff;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AudioTagMetadata {
@@ -510,7 +523,9 @@ fn mpeg_bitrate_kbps(version_bits: u8, br_bits: u8) -> Option<i32> {
 }
 
 fn parse_mpeg_audio_only(data: &[u8], start_offset: usize) -> Option<AudioTagMetadata> {
-    let search_limit = (start_offset + 8192).min(data.len().saturating_sub(4));
+    let search_limit = start_offset
+        .saturating_add(8192)
+        .min(data.len().checked_sub(4)?);
     let mut header_off = None;
     let mut i = start_offset;
     while i <= search_limit {
@@ -596,33 +611,30 @@ fn parse_flac(data: &[u8]) -> Option<AudioTagMetadata> {
             | ((data[pos + 2] as usize) << 8)
             | (data[pos + 3] as usize);
         pos += 4;
-        if pos + block_len > data.len() {
+        let Some(block) = data
+            .get(pos..)
+            .and_then(|remaining| remaining.get(..block_len))
+        else {
             break;
-        }
-        let block = &data[pos..pos + block_len];
+        };
         match block_type {
-            0 if block.len() >= 18 => {
-                // STREAMINFO: 80 bits already min/max block+frame sizes -> bytes 10..18
-                let packed = read_be_u64(&block[10..18]).unwrap_or(0);
-                let sr = ((packed >> 44) & 0xFFFFF) as i32;
-                let ch = (((packed >> 41) & 0x07) as i32) + 1;
-                let bps = (((packed >> 36) & 0x1F) as i32) + 1;
-                let total_samples = (packed & 0xF_FFFF_FFFF) as i64;
-                if sr > 0 {
-                    meta.sample_rate = Some(sr);
-                    meta.channels = Some(ch);
-                    meta.bits_per_sample = Some(bps);
-                    if total_samples > 0 {
-                        meta.duration_ms = Some((total_samples * 1000) / (sr as i64));
+            0 if pos == 8 => {
+                if let Ok(info) = FlacStreamInfo::parse(block) {
+                    meta.sample_rate = Some(info.sample_rate as i32);
+                    meta.channels = Some(info.channels as i32);
+                    meta.bits_per_sample = Some(info.bits_per_sample as i32);
+                    if info.total_samples > 0 {
+                        meta.duration_ms =
+                            Some((info.total_samples * 1000 / u64::from(info.sample_rate)) as i64);
                     }
                 }
             }
             4 => apply_vorbis_comment(block, &mut meta),
             6 if meta.artwork_offset.is_none() => {
-                if let Some((rel_off, img_len, mime)) = locate_flac_picture(block) {
-                    meta.artwork_offset = Some(pos + rel_off);
-                    meta.artwork_len = Some(img_len);
-                    meta.artwork_mime = Some(mime);
+                if let Some(picture) = parse_flac_picture(block) {
+                    meta.artwork_offset = Some(pos + picture.offset);
+                    meta.artwork_len = Some(picture.len);
+                    meta.artwork_mime = Some(picture.mime.to_owned());
                 }
             }
             _ => {}
@@ -636,53 +648,36 @@ fn parse_flac(data: &[u8]) -> Option<AudioTagMetadata> {
     Some(meta)
 }
 
-fn locate_flac_picture(block: &[u8]) -> Option<(usize, usize, String)> {
-    if block.len() < 32 {
+struct FlacPicture<'a> {
+    offset: usize,
+    len: usize,
+    mime: &'a str,
+    width: u32,
+    height: u32,
+}
+
+fn parse_flac_picture(block: &[u8]) -> Option<FlacPicture<'_>> {
+    let mime_len = read_be_u32(block.get(4..)?)? as usize;
+    let (mime, rest) = block.get(8..)?.split_at_checked(mime_len)?;
+    let desc_len = read_be_u32(rest)? as usize;
+    let dimensions = rest.get(4..)?.get(desc_len..)?;
+    let img_len = read_be_u32(dimensions.get(16..)?)? as usize;
+    let image = dimensions.get(20..)?;
+    if img_len == 0 || img_len > image.len() || !mime.iter().all(|b| (0x20..=0x7e).contains(b)) {
         return None;
     }
-    let mime_len = read_be_u32(&block[4..8])? as usize;
-    let off_after_mime = 8usize.checked_add(mime_len)?;
-    let mime = String::from_utf8_lossy(block.get(8..off_after_mime)?).into_owned();
-    let desc_len = read_be_u32(block.get(off_after_mime..off_after_mime + 4)?)? as usize;
-    let after_desc = off_after_mime + 4 + desc_len;
-    let img_len_off = after_desc + 16;
-    let img_len = read_be_u32(block.get(img_len_off..img_len_off + 4)?)? as usize;
-    let data_off = img_len_off + 4;
-    if data_off + img_len <= block.len() && img_len > 0 {
-        Some((data_off, img_len, mime))
-    } else {
-        None
-    }
+    Some(FlacPicture {
+        offset: block.len() - image.len(),
+        len: img_len,
+        mime: std::str::from_utf8(mime).ok()?,
+        width: read_be_u32(dimensions)?,
+        height: read_be_u32(dimensions.get(4..)?)?,
+    })
 }
 
 fn apply_vorbis_comment(block: &[u8], meta: &mut AudioTagMetadata) {
-    let Some(vendor_len) = read_le_u32(block).map(|v| v as usize) else {
-        return;
-    };
-    let mut pos = 4usize.saturating_add(vendor_len);
-    let Some(count) = block.get(pos..pos + 4).and_then(read_le_u32) else {
-        return;
-    };
-    pos += 4;
-    let safe_count = count.min(512);
-    for _ in 0..safe_count {
-        let Some(entry_len) = block
-            .get(pos..pos + 4)
-            .and_then(read_le_u32)
-            .map(|v| v as usize)
-        else {
-            break;
-        };
-        pos += 4;
-        if pos + entry_len > block.len() {
-            break;
-        }
-        if let Ok(entry) = std::str::from_utf8(&block[pos..pos + entry_len])
-            && let Some((k, v)) = entry.split_once('=')
-        {
-            apply_key_value_tag(k, v, meta);
-        }
-        pos += entry_len;
+    for (key, value) in vorbis_comment_kv(block) {
+        apply_key_value_tag(key, value, meta);
     }
 }
 
@@ -745,7 +740,10 @@ fn parse_ogg(data: &[u8]) -> Option<AudioTagMetadata> {
             .map(|&s| s as usize)
             .sum();
         let body_start = seg_table_end;
-        let body_end = (body_start + body_len).min(data.len());
+        let body_end = body_start + body_len;
+        if body_end > data.len() {
+            break;
+        }
         let pkt = &data[body_start..body_end];
 
         if pkt.starts_with(b"\x01vorbis") && pkt.len() >= 16 {
@@ -773,11 +771,14 @@ fn parse_ogg(data: &[u8]) -> Option<AudioTagMetadata> {
         let abs = tail_start + last_page;
         if abs + 14 <= data.len()
             && let Some(granule) = read_le_u64(&data[abs + 6..abs + 14])
+            && granule != u64::MAX
             && let Some(sr) = meta.sample_rate.filter(|&s| s > 0)
         {
-            let net_samples = granule.saturating_sub(pre_skip) as i64;
+            let net_samples = granule.saturating_sub(pre_skip);
             if net_samples > 0 {
-                meta.duration_ms = Some((net_samples * 1000) / (sr as i64));
+                meta.duration_ms = (u128::from(net_samples) * 1000 / sr as u128)
+                    .try_into()
+                    .ok();
             }
         }
     }
@@ -808,7 +809,17 @@ fn parse_wav(data: &[u8]) -> Option<AudioTagMetadata> {
         let id = &data[pos..pos + 4];
         let size = read_le_u32(&data[pos + 4..pos + 8]).unwrap_or(0) as usize;
         pos += 8;
-        let end = (pos + size).min(data.len());
+        let end = pos.checked_add(size)?;
+        if id == b"data" {
+            // Metadata callers can supply a header-only prefix.
+            data_bytes = size as u64;
+            if end > data.len() {
+                break;
+            }
+        }
+        if end > data.len() {
+            return None;
+        }
         let chunk = &data[pos..end];
 
         if id == b"fmt " && chunk.len() >= 16 {
@@ -816,8 +827,6 @@ fn parse_wav(data: &[u8]) -> Option<AudioTagMetadata> {
             meta.sample_rate = read_le_u32(&chunk[4..8]).map(|v| v as i32);
             byte_rate = read_le_u32(&chunk[8..12]).unwrap_or(0);
             meta.bits_per_sample = read_le_u16(&chunk[14..16]).map(|v| v as i32);
-        } else if id == b"data" {
-            data_bytes = size as u64;
         } else if id == b"LIST" && chunk.starts_with(b"INFO") {
             parse_wav_list_info(&chunk[4..], &mut meta);
         } else if (id == b"id3 " || id == b"ID3 ")
@@ -843,7 +852,7 @@ fn parse_wav(data: &[u8]) -> Option<AudioTagMetadata> {
 
     if byte_rate > 0 && data_bytes > 0 {
         meta.duration_ms = Some(((data_bytes * 1000) / (byte_rate as u64)) as i64);
-        meta.bitrate_kbps = Some(((byte_rate * 8) / 1000) as i32);
+        meta.bitrate_kbps = Some(((u64::from(byte_rate) * 8) / 1000) as i32);
     }
     Some(meta)
 }
@@ -854,8 +863,11 @@ fn parse_wav_list_info(info: &[u8], meta: &mut AudioTagMetadata) {
         let id = &info[pos..pos + 4];
         let size = read_le_u32(&info[pos + 4..pos + 8]).unwrap_or(0) as usize;
         pos += 8;
-        let end = (pos + size).min(info.len());
-        let val = String::from_utf8_lossy(&info[pos..end]).into_owned();
+        let Some(value) = info[pos..].get(..size) else {
+            break;
+        };
+        let end = pos + size;
+        let val = String::from_utf8_lossy(value);
         if let Some(cleaned) = sanitize_tag_text(&val) {
             match id {
                 b"INAM" => meta.title.get_or_insert(cleaned),
@@ -905,34 +917,18 @@ fn walk_mp4_boxes(
         return;
     }
     let mut pos = start;
-    while pos + 8 <= end {
-        let raw_size = read_be_u32(&data[pos..pos + 4]).unwrap_or(0) as u64;
-        let box_type = &data[pos + 4..pos + 8];
-        let (hdr_len, box_len) = if raw_size == 1 && pos + 16 <= end {
-            (
-                16usize,
-                read_be_u64(&data[pos + 8..pos + 16]).unwrap_or(0) as usize,
-            )
-        } else if raw_size == 0 {
-            (8usize, end - pos)
-        } else {
-            (8usize, raw_size as usize)
-        };
-        if box_len < hdr_len || pos + box_len > end {
-            break;
-        }
-        let body_start = pos + hdr_len;
-        let body_end = pos + box_len;
+    while let Some((atom, body_end)) = read_mp4_box(data, pos, end) {
+        let body_start = atom.payload_offset;
 
-        match box_type {
+        match &atom.box_type {
             b"moov" | b"udta" | b"trak" | b"mdia" => {
                 walk_mp4_boxes(data, body_start, body_end, depth + 1, meta);
             }
-            b"meta" if body_start + 4 <= body_end => {
+            b"meta" if atom.payload.len() >= 4 => {
                 walk_mp4_boxes(data, body_start + 4, body_end, depth + 1, meta);
             }
             b"ilst" => parse_mp4_ilst(data, body_start, body_end, meta),
-            b"mvhd" => parse_mp4_mvhd(&data[body_start..body_end], meta),
+            b"mvhd" => parse_mp4_mvhd(atom.payload, meta),
             _ => {}
         }
 
@@ -953,34 +949,24 @@ fn parse_mp4_mvhd(body: &[u8], meta: &mut AudioTagMetadata) {
         }
     } else if version == 1 && body.len() >= 32 {
         let timescale = read_be_u32(&body[20..24]).unwrap_or(0) as i64;
-        let duration = read_be_u64(&body[24..32]).unwrap_or(0) as i64;
-        if timescale > 0 && duration > 0 {
-            meta.duration_ms = Some((duration * 1000) / timescale);
+        let duration = read_be_u64(&body[24..32]).unwrap_or(0);
+        if timescale > 0 && duration > 0 && duration != u64::MAX {
+            meta.duration_ms = i64::try_from(u128::from(duration) * 1000 / timescale as u128).ok();
         }
     }
 }
 
 fn parse_mp4_ilst(data: &[u8], start: usize, end: usize, meta: &mut AudioTagMetadata) {
     let mut pos = start;
-    while pos + 8 <= end {
-        let size = read_be_u32(&data[pos..pos + 4]).unwrap_or(0) as usize;
-        if size < 8 || pos + size > end {
-            break;
-        }
-        let atom = &data[pos + 4..pos + 8];
-        let mut inner = pos + 8;
-        let atom_end = pos + size;
-        while inner + 8 <= atom_end {
-            let sub_size = read_be_u32(&data[inner..inner + 4]).unwrap_or(0) as usize;
-            let sub_type = &data[inner + 4..inner + 8];
-            if sub_size < 16 || inner + sub_size > atom_end {
-                break;
-            }
-            if sub_type == b"data" {
-                let data_type = read_be_u32(&data[inner + 8..inner + 12]).unwrap_or(0);
-                let payload_start = inner + 16;
-                let payload = &data[payload_start..inner + sub_size];
-                match atom {
+    while let Some((atom, atom_end)) = read_mp4_box(data, pos, end) {
+        let mut inner = atom.payload_offset;
+        while let Some((item, next)) = read_mp4_box(data, inner, atom_end) {
+            if &item.box_type == b"data"
+                && let Some(payload) = item.payload.get(8..)
+            {
+                let data_type = read_be_u32(item.payload).unwrap_or(0);
+                let payload_start = item.payload_offset + 8;
+                match &atom.box_type {
                     b"\xA9nam" => {
                         meta.title = sanitize_tag_text(&String::from_utf8_lossy(payload));
                     }
@@ -1022,7 +1008,7 @@ fn parse_mp4_ilst(data: &[u8], start: usize, end: usize, meta: &mut AudioTagMeta
                     _ => {}
                 }
             }
-            inner += sub_size;
+            inner = next;
         }
         pos = atom_end;
     }
@@ -1142,6 +1128,7 @@ mod tests {
         buf.push(0x00);
         buf.extend_from_slice(&[0, 0, 34]);
         let mut si = [0u8; 34];
+        si[..4].copy_from_slice(&[0x10, 0, 0x10, 0]); // 4096 samples per block
         // 44100 Hz, 2 ch, 16 bps, 441000 samples (= 10s)
         let packed: u64 = (44_100u64 << 44) | ((2 - 1) << 41) | ((16 - 1) << 36) | 441_000u64;
         si[10..18].copy_from_slice(&packed.to_be_bytes());
@@ -1191,5 +1178,1068 @@ mod tests {
         let parsed = parse_audio_tags(&buf).unwrap();
         assert_eq!(parsed.sample_rate, Some(48_000));
         assert_eq!(parsed.duration_ms, Some(10_000));
+    }
+
+    #[test]
+    fn ogg_granule_duration_uses_wide_arithmetic() {
+        let mut page = vec![0; 28 + 19];
+        page[..4].copy_from_slice(b"OggS");
+        page[26..28].copy_from_slice(&[1, 19]);
+        page[28..36].copy_from_slice(b"OpusHead");
+        page[36..38].copy_from_slice(&[1, 2]);
+        page[6..14].copy_from_slice(&i64::MAX.to_le_bytes());
+        assert_eq!(
+            parse_audio_tags(&page).unwrap().duration_ms,
+            Some(i64::MAX / 48)
+        );
+        page[6..14].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(parse_audio_tags(&page).unwrap().duration_ms, None);
+    }
+}
+
+/// Comprehensive container/audio/tag/replaygain/artwork/lyrics metadata for UI & diagnostics.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RichAudioMetadata {
+    /// Human-readable container label (`"Native FLAC"`, `"fMP4/DASH"`, `"Opus/OGG"`, `"M4A/AAC"`, `"MP3"`, etc.).
+    pub container: String,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub bit_depth: u32,
+    pub channels: u32,
+    pub average_bitrate_kbps: u32,
+    pub duration_ms: u64,
+    pub file_size_bytes: u64,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album_artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub year: Option<u32>,
+    pub isrc: Option<String>,
+    pub replaygain_track_gain: Option<String>,
+    pub replaygain_track_peak: Option<String>,
+    pub replaygain_album_gain: Option<String>,
+    pub replaygain_album_peak: Option<String>,
+    pub integrated_lufs: Option<f32>,
+    pub true_peak_db: Option<f32>,
+    pub has_cover_art: bool,
+    pub cover_art_width: Option<u32>,
+    pub cover_art_height: Option<u32>,
+    pub cover_art_mime: Option<String>,
+    pub has_synced_lyrics: bool,
+    pub has_plain_lyrics: bool,
+    pub synced_lyrics: Option<String>,
+    pub plain_lyrics: Option<String>,
+}
+
+/// Specification for lossless in-place native `.flac` metadata rewriting.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlacMetadataWriteSpec {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album_artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub year: Option<u32>,
+    pub isrc: Option<String>,
+    pub replaygain_track_gain: Option<String>,
+    pub replaygain_track_peak: Option<String>,
+    pub replaygain_album_gain: Option<String>,
+    pub replaygain_album_peak: Option<String>,
+    pub lufs: Option<String>,
+    pub true_peak: Option<String>,
+    pub synced_lyrics: Option<String>,
+    pub plain_lyrics: Option<String>,
+    pub cover_art_bytes: Option<Vec<u8>>,
+    pub cover_art_mime: Option<String>,
+    /// Remove existing `PICTURE` blocks when no nonempty replacement is supplied.
+    pub clear_cover_art: bool,
+    /// Preserve unrelated existing Vorbis Comments rather than replacing all comments.
+    pub preserve_existing_comments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataError {
+    InvalidFlac(String),
+    Io(String),
+}
+
+impl fmt::Display for MetadataError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFlac(msg) => write!(f, "invalid FLAC file: {msg}"),
+            Self::Io(msg) => write!(f, "metadata I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for MetadataError {}
+
+/// Parse width, height, and detected MIME type directly from encoded image bytes
+/// (PNG, JPEG SOF0..SOF15, WebP, GIF, BMP).
+pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
+    // PNG
+    if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w > 0 && h > 0 {
+            return Some((w, h, "image/png"));
+        }
+    }
+    // GIF
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h, "image/gif"));
+        }
+    }
+    // BMP
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        if w > 0 && h > 0 {
+            return Some((w, h, "image/bmp"));
+        }
+    }
+    // WebP (RIFF....WEBP)
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8X" && bytes.len() >= 30 {
+            let w =
+                1 + ((bytes[24] as u32) | ((bytes[25] as u32) << 8) | ((bytes[26] as u32) << 16));
+            let h =
+                1 + ((bytes[27] as u32) | ((bytes[28] as u32) << 8) | ((bytes[29] as u32) << 16));
+            return Some((w, h, "image/webp"));
+        }
+        if chunk == b"VP8L" && bytes.len() >= 25 {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Some((w, h, "image/webp"));
+        }
+        if chunk == b"VP8 "
+            && bytes.len() >= 30
+            && bytes[23] == 0x9D
+            && bytes[24] == 0x01
+            && bytes[25] == 0x2A
+        {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            if w > 0 && h > 0 {
+                return Some((w, h, "image/webp"));
+            }
+        }
+    }
+    // JPEG SOF markers
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 4 <= bytes.len() {
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0 | 0xC1
+                    | 0xC2
+                    | 0xC3
+                    | 0xC5
+                    | 0xC6
+                    | 0xC7
+                    | 0xC9
+                    | 0xCA
+                    | 0xCB
+                    | 0xCD
+                    | 0xCE
+                    | 0xCF
+            );
+            if is_sof && seg_len >= 7 && i + 7 <= bytes.len() {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                if w > 0 && h > 0 {
+                    return Some((w, h, "image/jpeg"));
+                }
+            }
+            i += seg_len;
+        }
+        return Some((0, 0, "image/jpeg"));
+    }
+    None
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    parse_image_dimensions(bytes)
+        .map(|(_, _, mime)| mime)
+        .unwrap_or("application/octet-stream")
+}
+
+fn parse_float_db(raw: &str) -> Option<f32> {
+    let mut cleaned = raw.trim();
+    for suffix in ["dBTP", "dbtp", "dB", "db", "LUFS", "lufs", "LU", "lu"] {
+        if let Some(stripped) = cleaned.strip_suffix(suffix) {
+            cleaned = stripped.trim();
+        }
+    }
+    cleaned.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+#[derive(Default)]
+struct ExtraTags {
+    genre: Option<String>,
+    isrc: Option<String>,
+    rg_track_gain: Option<String>,
+    rg_track_peak: Option<String>,
+    rg_album_gain: Option<String>,
+    rg_album_peak: Option<String>,
+    integrated_lufs: Option<f32>,
+    true_peak_db: Option<f32>,
+    flac_picture_dims: Option<(u32, u32)>,
+}
+
+fn apply_extra_kv(key: &str, value: &str, extra: &mut ExtraTags) {
+    let Some(cleaned) = sanitize_tag_text(value) else {
+        return;
+    };
+    let upper = key.trim().to_ascii_uppercase();
+    let short_key = upper.rsplit(':').next().unwrap_or(&upper);
+    match short_key {
+        "GENRE" | "TCON" => {
+            extra.genre.get_or_insert(cleaned);
+        }
+        "ISRC" | "TSRC" => {
+            extra.isrc.get_or_insert(cleaned);
+        }
+        "REPLAYGAIN_TRACK_GAIN" => {
+            if let Some(gain_db) = parse_float_db(&cleaned) {
+                extra.integrated_lufs.get_or_insert(-18.0 - gain_db);
+            }
+            extra.rg_track_gain.get_or_insert(cleaned);
+        }
+        "REPLAYGAIN_TRACK_PEAK" => {
+            if let Ok(lin) = cleaned.parse::<f32>()
+                && lin > 0.0
+                && lin.is_finite()
+            {
+                extra.true_peak_db.get_or_insert(20.0 * lin.log10());
+            }
+            extra.rg_track_peak.get_or_insert(cleaned);
+        }
+        "REPLAYGAIN_ALBUM_GAIN" => {
+            extra.rg_album_gain.get_or_insert(cleaned);
+        }
+        "REPLAYGAIN_ALBUM_PEAK" => {
+            extra.rg_album_peak.get_or_insert(cleaned);
+        }
+        "LUFS" | "INTEGRATED_LUFS" | "REPLAYGAIN_TRACK_LOUDNESS" => {
+            if let Some(v) = parse_float_db(&cleaned) {
+                extra.integrated_lufs = Some(v);
+            }
+        }
+        "TRUE_PEAK" | "TRUE_PEAK_DB" | "REPLAYGAIN_TRACK_TRUE_PEAK" => {
+            if let Some(v) = parse_float_db(&cleaned) {
+                extra.true_peak_db = Some(v);
+            }
+        }
+        "R128_TRACK_GAIN" => {
+            if let Ok(q78) = cleaned.parse::<i16>() {
+                let db = f32::from(q78) / 256.0;
+                extra.integrated_lufs.get_or_insert(-23.0 - db);
+                extra.rg_track_gain.get_or_insert(format!("{db:+.2} dB"));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn vorbis_comment_kv(block: &[u8]) -> impl Iterator<Item = (&str, &str)> {
+    vorbis_comments(block, 0)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let (key, value) = std::str::from_utf8(entry).ok()?.split_once('=')?;
+            Some((key.trim(), value))
+        })
+}
+
+fn scan_flac_extra_blocks(data: &[u8], extra: &mut ExtraTags) {
+    if data.len() < 8 || !data.starts_with(b"fLaC") {
+        return;
+    }
+    let mut pos = 4usize;
+    while pos + 4 <= data.len() {
+        let header = data[pos];
+        let is_last = (header & 0x80) != 0;
+        let block_type = header & 0x7F;
+        let block_len = ((data[pos + 1] as usize) << 16)
+            | ((data[pos + 2] as usize) << 8)
+            | (data[pos + 3] as usize);
+        pos += 4;
+        let Some(block) = data
+            .get(pos..)
+            .and_then(|remaining| remaining.get(..block_len))
+        else {
+            break;
+        };
+        match block_type {
+            4 => {
+                for (k, v) in vorbis_comment_kv(block) {
+                    apply_extra_kv(k, v, extra);
+                }
+            }
+            6 if extra.flac_picture_dims.is_none() => {
+                if let Some(picture) = parse_flac_picture(block)
+                    && picture.width > 0
+                    && picture.height > 0
+                {
+                    extra.flac_picture_dims = Some((picture.width, picture.height));
+                }
+            }
+            _ => {}
+        }
+        pos += block_len;
+        if is_last {
+            break;
+        }
+    }
+}
+
+fn scan_ogg_extra(data: &[u8], extra: &mut ExtraTags) {
+    let mut pos = 0usize;
+    let mut packet_idx = 0usize;
+    while pos + 27 <= data.len() && &data[pos..pos + 4] == b"OggS" && packet_idx < 8 {
+        let seg_count = data[pos + 26] as usize;
+        let seg_end = pos + 27 + seg_count;
+        if seg_end > data.len() {
+            break;
+        }
+        let body_len: usize = data[pos + 27..seg_end].iter().map(|&s| s as usize).sum();
+        let body_end = seg_end + body_len;
+        if body_end > data.len() {
+            break;
+        }
+        let pkt = &data[seg_end..body_end];
+        if pkt.starts_with(b"\x03vorbis") && pkt.len() > 7 {
+            for (k, v) in vorbis_comment_kv(&pkt[7..]) {
+                apply_extra_kv(k, v, extra);
+            }
+        } else if pkt.starts_with(b"OpusTags") && pkt.len() > 8 {
+            for (k, v) in vorbis_comment_kv(&pkt[8..]) {
+                apply_extra_kv(k, v, extra);
+            }
+        }
+        pos = body_end;
+        packet_idx += 1;
+    }
+}
+
+fn scan_id3_extra(data: &[u8], extra: &mut ExtraTags) {
+    if data.len() < 10 || !data.starts_with(b"ID3") {
+        return;
+    }
+    let version = data[3];
+    if !(3..=4).contains(&version) {
+        return;
+    }
+    let Some(tag_size) = decode_syncsafe_u32(&data[6..10]).map(|v| v as usize) else {
+        return;
+    };
+    let end = (10 + tag_size).min(data.len());
+    let mut pos = 10usize;
+    while pos + 10 <= end {
+        let id = &data[pos..pos + 4];
+        if id == b"\0\0\0\0" {
+            break;
+        }
+        let frame_size = if version == 4 {
+            decode_syncsafe_u32(&data[pos + 4..pos + 8]).unwrap_or(0) as usize
+        } else {
+            read_be_u32(&data[pos + 4..pos + 8]).unwrap_or(0) as usize
+        };
+        if frame_size == 0 || pos + 10 + frame_size > end {
+            break;
+        }
+        let payload = &data[pos + 10..pos + 10 + frame_size];
+        if let Ok(id_str) = std::str::from_utf8(id) {
+            match id_str {
+                "TCON" if !payload.is_empty() => {
+                    let txt = decode_id3_string(payload[0], &payload[1..]);
+                    if !txt.trim().is_empty() {
+                        apply_extra_kv("GENRE", txt.trim(), extra);
+                    }
+                }
+                "TSRC" if !payload.is_empty() => {
+                    let txt = decode_id3_string(payload[0], &payload[1..]);
+                    if !txt.trim().is_empty() {
+                        apply_extra_kv("ISRC", txt.trim(), extra);
+                    }
+                }
+                "TXXX" if payload.len() >= 2 => {
+                    let enc = payload[0];
+                    let body = &payload[1..];
+                    let (desc, val) = decode_id3_txxx(enc, body);
+                    if !desc.is_empty() && !val.is_empty() {
+                        apply_extra_kv(&desc, &val, extra);
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos += 10 + frame_size;
+    }
+}
+
+fn decode_id3_txxx(encoding: u8, body: &[u8]) -> (String, String) {
+    match encoding {
+        0 | 3 => {
+            let split = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+            let k = String::from_utf8_lossy(&body[..split]).trim().to_string();
+            let v = if split < body.len() {
+                String::from_utf8_lossy(&body[split + 1..])
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            (k, v)
+        }
+        _ => {
+            let s = decode_id3_string(encoding, body);
+            (String::new(), s)
+        }
+    }
+}
+
+fn detect_mp4_audio_codec_and_container(
+    data: &[u8],
+) -> (String, String, Option<crate::flac_remux::FlacStreamInfo>) {
+    let container_label = crate::flac_remux::detect_mp4_container_label(data);
+    if let Some(si) = mp4_flac_stream_info(data) {
+        return (container_label, "FLAC".to_string(), Some(si));
+    }
+    if mp4_has_sample_entry(data, b"fLaC") {
+        return (container_label, "FLAC".to_string(), None);
+    }
+    if mp4_has_sample_entry(data, b"alac") {
+        return ("M4A/ALAC".to_string(), "ALAC".to_string(), None);
+    }
+    if mp4_has_sample_entry(data, b"Opus") {
+        return (container_label, "Opus".to_string(), None);
+    }
+    if mp4_has_sample_entry(data, b"mp4a") {
+        return ("M4A/AAC".to_string(), "AAC".to_string(), None);
+    }
+    (container_label, "MP4".to_string(), None)
+}
+
+fn mp4_has_sample_entry(data: &[u8], target: &[u8; 4]) -> bool {
+    fn find(data: &[u8], path: &[&[u8; 4]], target: &[u8; 4]) -> Option<()> {
+        let mut pos = 0;
+        while let Some((atom, next)) = read_mp4_box(data, pos, data.len()) {
+            if let Some((expected, rest)) = path.split_first() {
+                if &atom.box_type == *expected && find(atom.payload, rest, target).is_some() {
+                    return Some(());
+                }
+            } else if &atom.box_type == b"stsd"
+                && let Some(entries) = atom.payload.get(8..)
+                && let Some(count) = atom.payload.get(4..8).and_then(read_be_u32)
+            {
+                let mut cursor = 0;
+                let mut found = false;
+                for _ in 0..count {
+                    let (entry, end) = read_mp4_box(entries, cursor, entries.len())?;
+                    found |= &entry.box_type == target && entry.payload.len() >= 28;
+                    cursor = end;
+                }
+                if found && cursor == entries.len() {
+                    return Some(());
+                }
+            }
+            pos = next;
+        }
+        None
+    }
+    find(data, &[b"moov", b"trak", b"mdia", b"minf", b"stbl"], target).is_some()
+}
+
+fn map_container_and_codec(
+    raw_container: &str,
+    data: &[u8],
+) -> (String, String, Option<crate::flac_remux::FlacStreamInfo>) {
+    match raw_container {
+        "flac" => ("Native FLAC".to_string(), "FLAC".to_string(), None),
+        "opus" => ("Opus/OGG".to_string(), "Opus".to_string(), None),
+        "ogg-vorbis" => ("Ogg Vorbis".to_string(), "Vorbis".to_string(), None),
+        "ogg" => ("Ogg".to_string(), "Ogg".to_string(), None),
+        "mp3" => ("MP3".to_string(), "MP3".to_string(), None),
+        "wav" => ("WAV".to_string(), "PCM".to_string(), None),
+        "mp4" => detect_mp4_audio_codec_and_container(data),
+        other => (other.to_string(), other.to_ascii_uppercase(), None),
+    }
+}
+
+/// Extract full `RichAudioMetadata` from container bytes (`extension` optional for lyrics fallback).
+pub fn read_audio_metadata_bytes(data: &[u8], extension: Option<&str>) -> RichAudioMetadata {
+    let base = parse_audio_tags(data).unwrap_or_default();
+    let mut extra = ExtraTags::default();
+    if data.starts_with(b"fLaC") {
+        scan_flac_extra_blocks(data, &mut extra);
+    } else if data.starts_with(b"OggS") {
+        scan_ogg_extra(data, &mut extra);
+    } else if data.starts_with(b"ID3") {
+        scan_id3_extra(data, &mut extra);
+    }
+
+    let (container, codec, fmp4_si) = map_container_and_codec(base.container, data);
+
+    let mut sample_rate = base.sample_rate.unwrap_or(0).max(0) as u32;
+    let mut bit_depth = base.bits_per_sample.unwrap_or(0).max(0) as u32;
+    let mut channels = base.channels.unwrap_or(0).max(0) as u32;
+    let mut duration_ms = base.duration_ms.unwrap_or(0).max(0) as u64;
+
+    if let Some(si) = fmp4_si {
+        if sample_rate == 0 {
+            sample_rate = si.sample_rate;
+        }
+        if bit_depth == 0 {
+            bit_depth = si.bits_per_sample;
+        }
+        if channels == 0 {
+            channels = si.channels;
+        }
+        if duration_ms == 0 && si.sample_rate > 0 && si.total_samples > 0 {
+            duration_ms = (si.total_samples * 1000) / si.sample_rate as u64;
+        }
+    }
+
+    let file_size_bytes = data.len() as u64;
+    let average_bitrate_kbps = if let Some(b) = base.bitrate_kbps.filter(|&v| v > 0) {
+        b as u32
+    } else if let Some(kbps) =
+        (u128::from(file_size_bytes) * 8).checked_div(u128::from(duration_ms))
+    {
+        u32::try_from(kbps).unwrap_or(u32::MAX)
+    } else {
+        0
+    };
+
+    let (cover_art_width, cover_art_height, cover_art_mime, has_cover_art) =
+        if let (Some(off), Some(len)) = (base.artwork_offset, base.artwork_len)
+            && let Some(img) = data.get(off..).and_then(|tail| tail.get(..len))
+            && len > 0
+        {
+            let parsed_img = parse_image_dimensions(img);
+            let mime = base
+                .artwork_mime
+                .clone()
+                .filter(|m| !m.is_empty())
+                .or_else(|| parsed_img.map(|(_, _, m)| m.to_string()));
+            let dims = parsed_img
+                .filter(|(w, h, _)| *w > 0 && *h > 0)
+                .map(|(w, h, _)| (w, h))
+                .or(extra.flac_picture_dims);
+            (dims.map(|(w, _)| w), dims.map(|(_, h)| h), mime, true)
+        } else {
+            (None, None, None, false)
+        };
+
+    let lyrics_bd =
+        crate::embedded_lyrics::extract_embedded_lyrics_breakdown(data, extension, None);
+
+    RichAudioMetadata {
+        container,
+        codec,
+        sample_rate,
+        bit_depth,
+        channels,
+        average_bitrate_kbps,
+        duration_ms,
+        file_size_bytes,
+        title: base.title,
+        artist: base.artist,
+        album_artist: base.album_artist,
+        album: base.album,
+        genre: extra.genre,
+        track_number: base.track_number.filter(|&v| v > 0).map(|v| v as u32),
+        disc_number: base.disc_number.filter(|&v| v > 0).map(|v| v as u32),
+        year: base.year.filter(|&v| v > 0).map(|v| v as u32),
+        isrc: extra.isrc,
+        replaygain_track_gain: extra.rg_track_gain,
+        replaygain_track_peak: extra.rg_track_peak,
+        replaygain_album_gain: extra.rg_album_gain,
+        replaygain_album_peak: extra.rg_album_peak,
+        integrated_lufs: extra.integrated_lufs,
+        true_peak_db: extra.true_peak_db,
+        has_cover_art,
+        cover_art_width,
+        cover_art_height,
+        cover_art_mime,
+        has_synced_lyrics: lyrics_bd.has_synced,
+        has_plain_lyrics: lyrics_bd.has_plain,
+        synced_lyrics: lyrics_bd.synced_lyrics,
+        plain_lyrics: lyrics_bd.plain_lyrics,
+    }
+}
+
+/// Read full `RichAudioMetadata` from a file path on disk.
+pub fn read_audio_metadata_file(path: &Path) -> Result<RichAudioMetadata, MetadataError> {
+    let bytes = fs::read(path)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let ext = path.extension().and_then(|s| s.to_str());
+    Ok(read_audio_metadata_bytes(&bytes, ext))
+}
+
+fn build_vorbis_comment_payload(
+    comments: &[(&str, Cow<'_, str>)],
+) -> Result<Vec<u8>, MetadataError> {
+    let vendor = b"ArchiveTune/at-core";
+    let len = comments
+        .iter()
+        .try_fold(8 + vendor.len(), |len, (key, value)| {
+            len.checked_add(5)?
+                .checked_add(key.len())?
+                .checked_add(value.len())
+                .filter(|&size| size <= MAX_FLAC_METADATA_BLOCK)
+        })
+        .ok_or_else(|| {
+            MetadataError::InvalidFlac("Vorbis comments exceed the FLAC metadata block size".into())
+        })?;
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+    out.extend_from_slice(vendor);
+    out.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+    for (k, v) in comments {
+        let entry_len = k.len() + 1 + v.len();
+        out.extend_from_slice(&(entry_len as u32).to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.push(b'=');
+        out.extend_from_slice(v.as_bytes());
+    }
+    Ok(out)
+}
+
+fn build_flac_picture_payload(
+    img_bytes: &[u8],
+    mime_override: Option<&str>,
+) -> Result<Vec<u8>, MetadataError> {
+    let mime = mime_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| sniff_image_mime(img_bytes));
+
+    let len = 32usize
+        .checked_add(mime.len())
+        .and_then(|len| len.checked_add(img_bytes.len()))
+        .filter(|&len| len <= MAX_FLAC_METADATA_BLOCK)
+        .ok_or_else(|| {
+            MetadataError::InvalidFlac("cover art exceeds the FLAC metadata block size".into())
+        })?;
+    if !mime.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return Err(MetadataError::InvalidFlac(
+            "cover art MIME type must be printable ASCII".into(),
+        ));
+    }
+    let (width, height) = parse_image_dimensions(img_bytes)
+        .map(|(w, h, _)| (w, h))
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(len);
+    out.extend_from_slice(&3u32.to_be_bytes()); // Picture type 3: Cover (front)
+    out.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+    out.extend_from_slice(mime.as_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes()); // Description length = 0
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&24u32.to_be_bytes()); // Color depth
+    out.extend_from_slice(&0u32.to_be_bytes()); // Indexed colors
+    out.extend_from_slice(&(img_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(img_bytes);
+    Ok(out)
+}
+
+fn write_flac_block(out: &mut Vec<u8>, block_type: u8, is_last: bool, payload: &[u8]) {
+    let header_byte = (block_type & 0x7F) | if is_last { 0x80 } else { 0x00 };
+    let len = payload.len() as u32;
+    out.push(header_byte);
+    out.push(((len >> 16) & 0xFF) as u8);
+    out.push(((len >> 8) & 0xFF) as u8);
+    out.push((len & 0xFF) as u8);
+    out.extend_from_slice(payload);
+}
+
+/// Losslessly rewrite Vorbis Comments and `PICTURE` metadata blocks in native `.flac` bytes,
+/// preserving `STREAMINFO`, `SEEKTABLE`, `CUESHEET`, and raw audio frames byte-for-byte.
+pub fn write_flac_metadata_bytes<'a>(
+    data: &'a [u8],
+    spec: &'a FlacMetadataWriteSpec,
+) -> Result<Vec<u8>, MetadataError> {
+    let parsed =
+        parse_native_flac_headers(data).map_err(|e| MetadataError::InvalidFlac(e.to_string()))?;
+    let mut blocks: Vec<(u8, Cow<'_, [u8]>)> = vec![(0, Cow::Borrowed(&data[8..42]))];
+    let mut merged_comments = Vec::new();
+    let mut pictures = Vec::new();
+    let replacement_cover = spec
+        .cover_art_bytes
+        .as_deref()
+        .filter(|img| !img.is_empty());
+    for (block_type, payload) in parsed.other_blocks {
+        match block_type {
+            1 => {}
+            4 => {
+                if spec.preserve_existing_comments {
+                    merged_comments.extend(
+                        vorbis_comment_kv(payload).map(|(key, value)| (key, Cow::Borrowed(value))),
+                    );
+                }
+            }
+            6 => {
+                if !spec.clear_cover_art && replacement_cover.is_none() {
+                    pictures.push(Cow::Borrowed(payload));
+                }
+            }
+            _ => blocks.push((block_type, Cow::Borrowed(payload))),
+        }
+    }
+
+    let mut set_comment = |key, aliases: &[&str], val: Option<Cow<'a, str>>| {
+        if let Some(v) = val {
+            merged_comments.retain(|(ek, _)| {
+                !ek.eq_ignore_ascii_case(key)
+                    && !aliases.iter().any(|alias| ek.eq_ignore_ascii_case(alias))
+            });
+            if !v.trim().is_empty() {
+                merged_comments.push((key, v));
+            }
+        }
+    };
+
+    for (key, aliases, value) in [
+        (
+            "ALBUMARTIST",
+            ["ALBUM ARTIST"].as_slice(),
+            &spec.album_artist,
+        ),
+        ("SYNCEDLYRICS", &["SYNCLYRICS"], &spec.synced_lyrics),
+        ("UNSYNCEDLYRICS", &["UNSYNCED LYRICS"], &spec.plain_lyrics),
+    ] {
+        set_comment(key, aliases, value.as_deref().map(Cow::Borrowed));
+    }
+    for (key, value) in [
+        ("TITLE", &spec.title),
+        ("ARTIST", &spec.artist),
+        ("ALBUM", &spec.album),
+        ("GENRE", &spec.genre),
+        ("ISRC", &spec.isrc),
+        ("REPLAYGAIN_TRACK_GAIN", &spec.replaygain_track_gain),
+        ("REPLAYGAIN_TRACK_PEAK", &spec.replaygain_track_peak),
+        ("REPLAYGAIN_ALBUM_GAIN", &spec.replaygain_album_gain),
+        ("REPLAYGAIN_ALBUM_PEAK", &spec.replaygain_album_peak),
+        ("LUFS", &spec.lufs),
+        ("TRUE_PEAK", &spec.true_peak),
+        ("LYRICS", &spec.plain_lyrics),
+    ] {
+        set_comment(key, &[], value.as_deref().map(Cow::Borrowed));
+    }
+    for (key, aliases, value) in [
+        ("TRACKNUMBER", [].as_slice(), spec.track_number),
+        ("DISCNUMBER", &[], spec.disc_number),
+        ("DATE", &["YEAR"], spec.year),
+    ] {
+        set_comment(
+            key,
+            aliases,
+            value.map(|number| Cow::Owned(number.to_string())),
+        );
+    }
+    blocks.push((
+        4,
+        Cow::Owned(build_vorbis_comment_payload(&merged_comments)?),
+    ));
+    if let Some(img) = replacement_cover {
+        pictures.push(Cow::Owned(build_flac_picture_payload(
+            img,
+            spec.cover_art_mime.as_deref(),
+        )?));
+    }
+    blocks.extend(pictures.into_iter().map(|pic| (6, pic)));
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"fLaC");
+    let total_blocks = blocks.len();
+    for (idx, (btype, payload)) in blocks.into_iter().enumerate() {
+        write_flac_block(&mut out, btype, idx + 1 == total_blocks, &payload);
+    }
+    out.extend_from_slice(&data[parsed.frames_offset..]);
+    Ok(out)
+}
+
+/// Losslessly update metadata blocks of a native `.flac` file on disk in-place and return updated `RichAudioMetadata`.
+pub fn write_flac_metadata_file(
+    path: &Path,
+    spec: &FlacMetadataWriteSpec,
+) -> Result<RichAudioMetadata, MetadataError> {
+    let original = fs::read(path)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let updated = write_flac_metadata_bytes(&original, spec)?;
+    fs::write(path, &updated)
+        .map_err(|e| MetadataError::Io(format!("failed to write {}: {e}", path.display())))?;
+    Ok(read_audio_metadata_bytes(&updated, Some("flac")))
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    use super::*;
+    use crate::flac_remux::{test_helpers, verify_flac_integrity_bytes};
+
+    fn minimal_png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]); // RGBA
+        png.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC for header-dim test
+        png
+    }
+
+    #[test]
+    fn flac_metadata_round_trip_preserves_audio_integrity_and_tags() {
+        let pcm: Vec<i16> = (0..1024).map(|i| ((i * 37) % 10_000) as i16).collect();
+        let flac_bytes = test_helpers::build_native_flac_from_i16(&pcm, 44_100, 256);
+
+        let png = minimal_png_bytes(600, 600);
+        let spec = FlacMetadataWriteSpec {
+            title: Some("Midnight Signal".into()),
+            artist: Some("ArchiveTune Ensemble".into()),
+            album_artist: Some("ArchiveTune".into()),
+            album: Some("Lossless Reference".into()),
+            genre: Some("Electronic".into()),
+            track_number: Some(3),
+            disc_number: Some(1),
+            year: Some(2026),
+            isrc: Some("USAT12600001".into()),
+            replaygain_track_gain: Some("-6.42 dB".into()),
+            replaygain_track_peak: Some("0.912000".into()),
+            replaygain_album_gain: Some("-6.10 dB".into()),
+            replaygain_album_peak: Some("0.980000".into()),
+            lufs: Some("-11.5 LUFS".into()),
+            true_peak: Some("-0.8 dB".into()),
+            synced_lyrics: Some("[00:01.00]First synced line\n[00:03.50]Second line".into()),
+            plain_lyrics: Some("First synced line\nSecond line".into()),
+            cover_art_bytes: Some(png),
+            cover_art_mime: Some("image/png".into()),
+            clear_cover_art: false,
+            preserve_existing_comments: false,
+        };
+
+        let updated = write_flac_metadata_bytes(&flac_bytes, &spec).unwrap();
+        let original_frames = parse_native_flac_headers(&flac_bytes)
+            .unwrap()
+            .frames_offset;
+        let updated_frames = parse_native_flac_headers(&updated).unwrap().frames_offset;
+        assert_eq!(&flac_bytes[original_frames..], &updated[updated_frames..]);
+        let art = parse_audio_tags(&updated).unwrap();
+        let start = art.artwork_offset.unwrap();
+        assert_eq!(
+            &updated[start..start + art.artwork_len.unwrap()],
+            spec.cover_art_bytes.as_deref().unwrap()
+        );
+        let integrity = verify_flac_integrity_bytes(&updated);
+        assert!(
+            integrity.valid,
+            "integrity error: {:?}",
+            integrity.error_message
+        );
+        assert_eq!(integrity.decoded_total_samples, 1024);
+
+        let rich = read_audio_metadata_bytes(&updated, Some("flac"));
+        assert_eq!(rich.container, "Native FLAC");
+        assert_eq!(rich.codec, "FLAC");
+        assert_eq!(rich.sample_rate, 44_100);
+        assert_eq!(rich.bit_depth, 16);
+        assert_eq!(rich.title.as_deref(), Some("Midnight Signal"));
+        assert_eq!(rich.artist.as_deref(), Some("ArchiveTune Ensemble"));
+        assert_eq!(rich.album_artist.as_deref(), Some("ArchiveTune"));
+        assert_eq!(rich.album.as_deref(), Some("Lossless Reference"));
+        assert_eq!(rich.genre.as_deref(), Some("Electronic"));
+        assert_eq!(rich.track_number, Some(3));
+        assert_eq!(rich.disc_number, Some(1));
+        assert_eq!(rich.year, Some(2026));
+        assert_eq!(rich.isrc.as_deref(), Some("USAT12600001"));
+        assert_eq!(rich.replaygain_track_gain.as_deref(), Some("-6.42 dB"));
+        assert_eq!(rich.replaygain_track_peak.as_deref(), Some("0.912000"));
+        assert_eq!(rich.replaygain_album_gain.as_deref(), Some("-6.10 dB"));
+        assert_eq!(rich.replaygain_album_peak.as_deref(), Some("0.980000"));
+        assert!((rich.integrated_lufs.unwrap() - (-11.5)).abs() < 0.01);
+        assert!((rich.true_peak_db.unwrap() - (-0.8)).abs() < 0.01);
+        assert!(rich.has_cover_art);
+        assert_eq!(rich.cover_art_width, Some(600));
+        assert_eq!(rich.cover_art_height, Some(600));
+        assert_eq!(rich.cover_art_mime.as_deref(), Some("image/png"));
+        assert!(rich.has_synced_lyrics);
+        assert!(rich.has_plain_lyrics);
+        assert_eq!(
+            rich.synced_lyrics.as_deref(),
+            Some("[00:01.00]First synced line\n[00:03.50]Second line")
+        );
+        assert_eq!(
+            rich.plain_lyrics.as_deref(),
+            Some("First synced line\nSecond line")
+        );
+
+        let empty_cover = FlacMetadataWriteSpec {
+            cover_art_bytes: Some(Vec::new()),
+            preserve_existing_comments: true,
+            ..Default::default()
+        };
+        let retained = write_flac_metadata_bytes(&updated, &empty_cover).unwrap();
+        let retained_tags = parse_audio_tags(&retained).unwrap();
+        let start = retained_tags.artwork_offset.unwrap();
+        let len = retained_tags.artwork_len.unwrap();
+        assert_eq!(
+            &retained[start..start + len],
+            spec.cover_art_bytes.as_deref().unwrap()
+        );
+
+        let edit = FlacMetadataWriteSpec {
+            title: Some("New title".into()),
+            synced_lyrics: Some(String::new()),
+            clear_cover_art: true,
+            preserve_existing_comments: true,
+            ..Default::default()
+        };
+        let edited = write_flac_metadata_bytes(&updated, &edit).unwrap();
+        let frames_offset = parse_native_flac_headers(&edited).unwrap().frames_offset;
+        assert_eq!(&edited[frames_offset..], &flac_bytes[original_frames..]);
+        let rich = read_audio_metadata_bytes(&edited, Some("flac"));
+        assert_eq!(rich.title.as_deref(), Some("New title"));
+        assert_eq!(rich.artist.as_deref(), spec.artist.as_deref());
+        assert_eq!(
+            rich.replaygain_track_gain.as_deref(),
+            spec.replaygain_track_gain.as_deref()
+        );
+        assert_eq!(
+            rich.replaygain_album_peak.as_deref(),
+            spec.replaygain_album_peak.as_deref()
+        );
+        assert_eq!(rich.plain_lyrics.as_deref(), spec.plain_lyrics.as_deref());
+        assert!(!rich.has_synced_lyrics);
+        assert!(!rich.has_cover_art);
+    }
+
+    #[test]
+    fn malformed_comments_do_not_hide_unicode_tags_or_valid_r128_gain() {
+        let original = test_helpers::build_native_flac_from_i16(&[123; 64], 44_100, 64);
+        let tags: &[&[u8]] = &[
+            b"TITLE=\xff",
+            b"no delimiter",
+            "title=夜の歌 🎶".as_bytes(),
+            "SYNCEDLYRICS=[00:01.00]夜の歌".as_bytes(),
+            "UNSYNCEDLYRICS=夜の歌".as_bytes(),
+            b"R128_TRACK_GAIN=NaN",
+            b"R128_TRACK_GAIN=32768",
+            b"R128_TRACK_GAIN=-256",
+        ];
+        let mut comments = Vec::new();
+        comments.extend_from_slice(&0u32.to_le_bytes());
+        comments.extend_from_slice(&(tags.len() as u32).to_le_bytes());
+        for tag in tags {
+            comments.extend_from_slice(&(tag.len() as u32).to_le_bytes());
+            comments.extend_from_slice(tag);
+        }
+        let frames_offset = parse_native_flac_headers(&original).unwrap().frames_offset;
+        let mut tagged = original[..frames_offset].to_vec();
+        tagged[4] &= 0x7f;
+        write_flac_block(&mut tagged, 4, true, &comments);
+        tagged.extend_from_slice(&original[frames_offset..]);
+
+        let rich = read_audio_metadata_bytes(&tagged, Some("flac"));
+        assert_eq!(rich.title.as_deref(), Some("夜の歌 🎶"));
+        assert_eq!(rich.synced_lyrics.as_deref(), Some("[00:01.00]夜の歌"));
+        assert_eq!(rich.plain_lyrics.as_deref(), Some("夜の歌"));
+        assert_eq!(rich.replaygain_track_gain.as_deref(), Some("-1.00 dB"));
+        assert_eq!(rich.integrated_lufs, Some(-22.0));
+    }
+
+    #[test]
+    fn oversized_artwork_and_combined_comments_are_rejected() {
+        let original = test_helpers::build_native_flac_from_i16(&[123; 64], 44_100, 64);
+        let oversize_art = FlacMetadataWriteSpec {
+            cover_art_bytes: Some(vec![0; MAX_FLAC_METADATA_BLOCK]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_flac_metadata_bytes(&original, &oversize_art),
+            Err(MetadataError::InvalidFlac(message)) if message.contains("cover art")
+        ));
+        let oversize_tags = FlacMetadataWriteSpec {
+            plain_lyrics: Some("x".repeat(MAX_FLAC_METADATA_BLOCK / 2)),
+            ..Default::default()
+        };
+        assert!(matches!(
+            write_flac_metadata_bytes(&original, &oversize_tags),
+            Err(MetadataError::InvalidFlac(message)) if message.contains("Vorbis comments")
+        ));
+        assert!(verify_flac_integrity_bytes(&original).valid);
+    }
+
+    #[test]
+    fn malformed_picture_lengths_are_ignored_and_corrupt_streaminfo_is_rejected() {
+        let mut original = test_helpers::build_native_flac_from_i16(&[123; 64], 44_100, 64);
+        let spec = FlacMetadataWriteSpec {
+            cover_art_bytes: Some(minimal_png_bytes(2, 3)),
+            ..Default::default()
+        };
+        let mut tagged = write_flac_metadata_bytes(&original, &spec).unwrap();
+        let art_offset = parse_audio_tags(&tagged).unwrap().artwork_offset.unwrap();
+        tagged[art_offset - 4..art_offset].copy_from_slice(&u32::MAX.to_be_bytes());
+        let rich = read_audio_metadata_bytes(&tagged, Some("flac"));
+        assert!(!rich.has_cover_art);
+        assert_eq!(rich.cover_art_width, None);
+
+        original[8..10].fill(0);
+        assert_eq!(parse_audio_tags(&original).unwrap().sample_rate, None);
+        assert!(matches!(
+            write_flac_metadata_bytes(&original, &spec),
+            Err(MetadataError::InvalidFlac(_))
+        ));
+    }
+
+    #[test]
+    fn parses_jpeg_sof0_dimensions_from_image_bytes() {
+        let jpg: [u8; 20] = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0
+            0xFF, 0xC0, 0x00, 0x09, 0x08, // SOF0, len 9, prec 8
+            0x04, 0xB0, // height = 1200
+            0x04, 0xB0, // width = 1200
+            0x03, // components
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(
+            parse_image_dimensions(&jpg),
+            Some((1200, 1200, "image/jpeg"))
+        );
     }
 }

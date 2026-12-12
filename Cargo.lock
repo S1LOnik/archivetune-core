@@ -187,6 +187,7 @@ dependencies = [
  "at-pair",
  "at-proto",
  "at-sync",
+ "at-uniffi",
  "hex",
  "napi",
  "napi-derive",

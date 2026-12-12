@@ -1,0 +1,387 @@
+// ArchiveTune (2026)
+// © Rukamori — github.com/rukamori
+// GPL-3.0 License | Contributors: see git history
+
+use napi::bindgen_prelude::*;
+use napi_derive::napi;
+use std::path::Path;
+
+#[napi(string_enum)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpectrogramRange {
+    /// Full spectrum from 0 Hz up to Nyquist (`sample_rate / 2`).
+    Full,
+    /// High-frequency inspection through `min(22.05 kHz, Nyquist)`, starting at
+    /// 10 kHz when Nyquist exceeds 10 kHz and at half of Nyquist otherwise.
+    Zoom,
+}
+
+impl From<SpectrogramRange> for at_core::SpectrogramRange {
+    fn from(value: SpectrogramRange) -> Self {
+        match value {
+            SpectrogramRange::Full => Self::Full,
+            SpectrogramRange::Zoom => Self::Zoom,
+        }
+    }
+}
+
+/// Flat row-major 2D STFT spectrogram ready for Node and Electron consumers.
+///
+/// Pixel layout: `pixels[row * width + col]`, where `row = 0` is `max_freq_hz`
+/// (top), `row = height - 1` is `min_freq_hz` (bottom), and `col = 0 .. width`
+/// advances linearly across `0 .. duration_ms`.
+#[napi(object, object_from_js = false)]
+pub struct SpectrogramData {
+    pub width: u32,
+    pub height: u32,
+    pub min_freq_hz: f32,
+    pub max_freq_hz: f32,
+    pub min_db: f32,
+    pub max_db: f32,
+    pub duration_ms: BigInt,
+    pub layout: String,
+    pub pixels: Buffer,
+}
+
+impl From<at_core::SpectrogramData> for SpectrogramData {
+    fn from(value: at_core::SpectrogramData) -> Self {
+        Self {
+            width: value.width,
+            height: value.height,
+            min_freq_hz: value.min_freq_hz,
+            max_freq_hz: value.max_freq_hz,
+            min_db: value.min_db,
+            max_db: value.max_db,
+            duration_ms: value.duration_ms.into(),
+            layout: value.layout,
+            pixels: value.pixels.into(),
+        }
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct AcousticAuditResult {
+    pub verdict: String,
+    pub cutoff_hz: f32,
+    pub roll_off_hz: f32,
+    pub nyquist_hz: f32,
+    pub high_band_energy_ratio: f64,
+    pub sample_rate: u32,
+    pub bit_depth: u32,
+    pub bitrate_kbps: u32,
+    pub codec: String,
+    pub container: String,
+    pub is_true_lossless: bool,
+    pub confidence: f32,
+    pub reason: String,
+    pub summary: String,
+}
+
+impl From<at_core::AcousticAuditReport> for AcousticAuditResult {
+    fn from(v: at_core::AcousticAuditReport) -> Self {
+        Self {
+            verdict: v.verdict,
+            cutoff_hz: v.cutoff_hz,
+            roll_off_hz: v.roll_off_hz,
+            nyquist_hz: v.nyquist_hz,
+            high_band_energy_ratio: v.high_band_energy_ratio,
+            sample_rate: v.sample_rate,
+            bit_depth: v.bit_depth,
+            bitrate_kbps: v.bitrate_kbps,
+            codec: v.codec,
+            container: v.container,
+            is_true_lossless: v.is_true_lossless,
+            confidence: v.confidence,
+            reason: v.reason,
+            summary: v.summary,
+        }
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct RichAudioMetadata {
+    pub container: String,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub bit_depth: u32,
+    pub channels: u32,
+    pub average_bitrate_kbps: u32,
+    pub duration_ms: BigInt,
+    pub file_size_bytes: BigInt,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album_artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub year: Option<u32>,
+    pub isrc: Option<String>,
+    pub replaygain_track_gain: Option<String>,
+    pub replaygain_track_peak: Option<String>,
+    pub replaygain_album_gain: Option<String>,
+    pub replaygain_album_peak: Option<String>,
+    pub integrated_lufs: Option<f32>,
+    pub true_peak_db: Option<f32>,
+    pub has_cover_art: bool,
+    pub cover_art_width: Option<u32>,
+    pub cover_art_height: Option<u32>,
+    pub cover_art_mime: Option<String>,
+    pub has_synced_lyrics: bool,
+    pub has_plain_lyrics: bool,
+    pub synced_lyrics: Option<String>,
+    pub plain_lyrics: Option<String>,
+}
+
+impl From<at_core::RichAudioMetadata> for RichAudioMetadata {
+    fn from(v: at_core::RichAudioMetadata) -> Self {
+        Self {
+            container: v.container,
+            codec: v.codec,
+            sample_rate: v.sample_rate,
+            bit_depth: v.bit_depth,
+            channels: v.channels,
+            average_bitrate_kbps: v.average_bitrate_kbps,
+            duration_ms: v.duration_ms.into(),
+            file_size_bytes: v.file_size_bytes.into(),
+            title: v.title,
+            artist: v.artist,
+            album_artist: v.album_artist,
+            album: v.album,
+            genre: v.genre,
+            track_number: v.track_number,
+            disc_number: v.disc_number,
+            year: v.year,
+            isrc: v.isrc,
+            replaygain_track_gain: v.replaygain_track_gain,
+            replaygain_track_peak: v.replaygain_track_peak,
+            replaygain_album_gain: v.replaygain_album_gain,
+            replaygain_album_peak: v.replaygain_album_peak,
+            integrated_lufs: v.integrated_lufs,
+            true_peak_db: v.true_peak_db,
+            has_cover_art: v.has_cover_art,
+            cover_art_width: v.cover_art_width,
+            cover_art_height: v.cover_art_height,
+            cover_art_mime: v.cover_art_mime,
+            has_synced_lyrics: v.has_synced_lyrics,
+            has_plain_lyrics: v.has_plain_lyrics,
+            synced_lyrics: v.synced_lyrics,
+            plain_lyrics: v.plain_lyrics,
+        }
+    }
+}
+
+#[napi(object, object_to_js = false)]
+#[derive(Default)]
+pub struct FlacMetadataWriteInput {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album_artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub track_number: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub year: Option<u32>,
+    pub isrc: Option<String>,
+    pub replaygain_track_gain: Option<String>,
+    pub replaygain_track_peak: Option<String>,
+    pub replaygain_album_gain: Option<String>,
+    pub replaygain_album_peak: Option<String>,
+    pub lufs: Option<String>,
+    pub true_peak: Option<String>,
+    pub synced_lyrics: Option<String>,
+    pub plain_lyrics: Option<String>,
+    pub cover_art_bytes: Option<Buffer>,
+    pub cover_art_mime: Option<String>,
+    pub clear_cover_art: bool,
+    pub preserve_existing_comments: bool,
+}
+
+impl From<FlacMetadataWriteInput> for at_core::FlacMetadataWriteSpec {
+    fn from(v: FlacMetadataWriteInput) -> Self {
+        Self {
+            title: v.title,
+            artist: v.artist,
+            album_artist: v.album_artist,
+            album: v.album,
+            genre: v.genre,
+            track_number: v.track_number,
+            disc_number: v.disc_number,
+            year: v.year,
+            isrc: v.isrc,
+            replaygain_track_gain: v.replaygain_track_gain,
+            replaygain_track_peak: v.replaygain_track_peak,
+            replaygain_album_gain: v.replaygain_album_gain,
+            replaygain_album_peak: v.replaygain_album_peak,
+            lufs: v.lufs,
+            true_peak: v.true_peak,
+            synced_lyrics: v.synced_lyrics,
+            plain_lyrics: v.plain_lyrics,
+            cover_art_bytes: v.cover_art_bytes.map(Vec::from),
+            cover_art_mime: v.cover_art_mime,
+            clear_cover_art: v.clear_cover_art,
+            preserve_existing_comments: v.preserve_existing_comments,
+        }
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct FlacRemuxResult {
+    pub input_container: String,
+    pub was_already_flac: bool,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bits_per_sample: u32,
+    pub total_samples: BigInt,
+    pub frame_count: BigInt,
+    pub duration_ms: BigInt,
+    pub seekpoint_count: u32,
+    pub md5_present: bool,
+    pub output_size_bytes: BigInt,
+}
+
+impl From<at_core::FlacRemuxResult> for FlacRemuxResult {
+    fn from(v: at_core::FlacRemuxResult) -> Self {
+        Self {
+            input_container: v.input_container,
+            was_already_flac: v.was_already_flac,
+            sample_rate: v.sample_rate,
+            channels: v.channels,
+            bits_per_sample: v.bits_per_sample,
+            total_samples: v.total_samples.into(),
+            frame_count: v.frame_count.into(),
+            duration_ms: v.duration_ms.into(),
+            seekpoint_count: v.seekpoint_count,
+            md5_present: v.md5_present,
+            output_size_bytes: v.output_size_bytes.into(),
+        }
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct FlacIntegrityResult {
+    pub valid: bool,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bits_per_sample: u32,
+    pub streaminfo_total_samples: BigInt,
+    pub decoded_total_samples: BigInt,
+    pub frame_count: BigInt,
+    pub crc_mismatches: u32,
+    pub has_seektable: bool,
+    pub md5_present: bool,
+    pub error_message: Option<String>,
+}
+
+impl From<at_core::FlacIntegrityResult> for FlacIntegrityResult {
+    fn from(v: at_core::FlacIntegrityResult) -> Self {
+        Self {
+            valid: v.valid,
+            sample_rate: v.sample_rate,
+            channels: v.channels,
+            bits_per_sample: v.bits_per_sample,
+            streaminfo_total_samples: v.streaminfo_total_samples.into(),
+            decoded_total_samples: v.decoded_total_samples.into(),
+            frame_count: v.frame_count.into(),
+            crc_mismatches: v.crc_mismatches,
+            has_seektable: v.has_seektable,
+            md5_present: v.md5_present,
+            error_message: v.error_message,
+        }
+    }
+}
+
+#[napi]
+pub fn audit_audio_file(path: String) -> Result<AcousticAuditResult> {
+    let report = at_core::audit_audio_file(Path::new(&path)).map_err(audit_error)?;
+    Ok(report.into())
+}
+
+/// Generate a spectrogram with up to 8192 pixels per axis and 16 MiB of pixels.
+#[napi]
+pub fn generate_spectrogram(
+    path: String,
+    width: u32,
+    height: u32,
+    range: SpectrogramRange,
+) -> Result<SpectrogramData> {
+    let spec = at_core::build_spectrogram_from_file(Path::new(&path), width, height, range.into())
+        .map_err(audit_error)?;
+    Ok(spec.into())
+}
+
+/// Generate a spectrogram from nonempty mono PCM with a positive sample rate.
+#[napi]
+pub fn generate_spectrogram_from_pcm(
+    samples: Float32Array,
+    sample_rate: u32,
+    width: u32,
+    height: u32,
+    range: SpectrogramRange,
+) -> Result<SpectrogramData> {
+    let spec = at_core::build_spectrogram_from_samples(
+        samples.as_ref(),
+        sample_rate,
+        width,
+        height,
+        range.into(),
+    )
+    .map_err(audit_error)?;
+    Ok(spec.into())
+}
+
+#[napi]
+pub fn read_audio_metadata(path: String) -> Result<RichAudioMetadata> {
+    let meta = at_core::read_audio_metadata_file(Path::new(&path)).map_err(metadata_error)?;
+    Ok(meta.into())
+}
+
+#[napi]
+pub fn write_flac_metadata(
+    path: String,
+    metadata: FlacMetadataWriteInput,
+) -> Result<RichAudioMetadata> {
+    if metadata
+        .cover_art_bytes
+        .as_ref()
+        .is_some_and(|cover| cover.len() > at_core::audio_tags::MAX_FLAC_METADATA_BLOCK)
+    {
+        return Err(metadata_error(at_core::MetadataError::InvalidFlac(
+            "cover art exceeds the FLAC metadata block size".into(),
+        )));
+    }
+    let spec: at_core::FlacMetadataWriteSpec = metadata.into();
+    let updated =
+        at_core::write_flac_metadata_file(Path::new(&path), &spec).map_err(metadata_error)?;
+    Ok(updated.into())
+}
+
+#[napi]
+pub fn remux_fmp4_to_flac(input_path: String, output_path: String) -> Result<FlacRemuxResult> {
+    let res = at_core::remux_fmp4_to_flac(Path::new(&input_path), Path::new(&output_path))
+        .map_err(remux_error)?;
+    Ok(res.into())
+}
+
+#[napi]
+pub fn verify_flac_integrity(path: String) -> Result<FlacIntegrityResult> {
+    let res = at_core::verify_flac_integrity(Path::new(&path)).map_err(remux_error)?;
+    Ok(res.into())
+}
+fn audit_error(err: at_core::AuditError) -> Error {
+    match err {
+        at_core::AuditError::InvalidInput(_) => Error::new(Status::InvalidArg, err.to_string()),
+        _ => Error::from_reason(err.to_string()),
+    }
+}
+
+fn metadata_error(err: at_core::MetadataError) -> Error {
+    Error::from_reason(err.to_string())
+}
+
+fn remux_error(err: at_core::RemuxError) -> Error {
+    match err {
+        at_core::RemuxError::InvalidInput(_) => Error::new(Status::InvalidArg, err.to_string()),
+        _ => Error::from_reason(err.to_string()),
+    }
+}

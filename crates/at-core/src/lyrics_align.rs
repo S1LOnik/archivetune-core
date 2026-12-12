@@ -19,6 +19,7 @@ use std::f64::consts::PI;
 pub const MIN_TEMPO_RATIO: f64 = 0.65;
 pub const MAX_TEMPO_RATIO: f64 = 1.60;
 const ENVELOPE_HOP_MS: usize = 20; // 50 Hz vocal activity curve
+const MAX_ENVELOPE_FRAMES: usize = 3_600_000 / ENVELOPE_HOP_MS;
 const BANDPASS_LOW_HZ: f64 = 300.0;
 const BANDPASS_HIGH_HZ: f64 = 3400.0;
 const BOUNDARY_WINDOW_FRAMES: usize = 10; // 200 ms on each side of line edge
@@ -112,14 +113,14 @@ fn compute_vocal_envelope(samples: &[f32], sample_rate: u32, track_duration_ms: 
 
     let hop_samples = ((sr * (ENVELOPE_HOP_MS as f64 / 1000.0)).round() as usize).max(1);
     let expected_frames = (track_duration_ms as usize / ENVELOPE_HOP_MS).max(1);
-    let raw_frames = (samples.len() + hop_samples - 1) / hop_samples;
+    let raw_frames = samples.len().div_ceil(hop_samples);
     let n_frames = raw_frames.max(expected_frames);
+    if n_frames > MAX_ENVELOPE_FRAMES || samples.iter().any(|sample| !sample.is_finite()) {
+        return Vec::new();
+    }
 
     let mut env = vec![0.0_f64; n_frames];
     for (frame_idx, chunk) in samples.chunks(hop_samples).enumerate() {
-        if frame_idx >= n_frames {
-            break;
-        }
         let mut sum_sq = 0.0_f64;
         if apply_bandpass {
             for &s in chunk {
@@ -331,6 +332,7 @@ fn evaluate_candidate(
 
 /// Align lyric line intervals `[(start_ms, end_ms)]` against mono PCM samples
 /// using 300–3400 Hz vocal-envelope correlation and coarse-to-fine grid search.
+/// An envelope exceeding one hour or containing non-finite PCM yields zero confidence.
 pub fn align_lyrics_to_audio(
     samples: &[f32],
     sample_rate: u32,
@@ -338,8 +340,8 @@ pub fn align_lyrics_to_audio(
     track_duration_ms: u32,
     initial_tempo_ratio: Option<f64>,
 ) -> LyricsAlignResult {
+    let initial_tempo_ratio = initial_tempo_ratio.filter(|v| v.is_finite() && *v > 0.0);
     let center_ratio = initial_tempo_ratio
-        .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(1.0)
         .clamp(MIN_TEMPO_RATIO, MAX_TEMPO_RATIO);
 
@@ -378,7 +380,7 @@ pub fn align_lyrics_to_audio(
         (MIN_TEMPO_RATIO, MAX_TEMPO_RATIO)
     };
 
-    let offset_bound_ms: i32 = ((track_duration_ms as i32) / 5).clamp(4000, 12000);
+    let offset_bound_ms = (track_duration_ms / 5).clamp(4000, 12000) as i32;
 
     // Stage 1: Coarse grid
     let coarse_ratio_step = 0.01_f64;
@@ -393,7 +395,8 @@ pub fn align_lyrics_to_audio(
         while off <= offset_bound_ms {
             let (raw_score, pearson) = evaluate_candidate(&stats, &sorted_intervals, rc, off);
             // Tiny tie-breaker toward center_ratio and smaller offset magnitude.
-            let prior = 0.002 * (rc - center_ratio).powi(2) + 0.0005 * ((off as f64) / 10000.0).powi(2);
+            let prior =
+                0.002 * (rc - center_ratio).powi(2) + 0.0005 * ((off as f64) / 10000.0).powi(2);
             let score = raw_score - prior;
             coarse_scores.push(raw_score);
             top_peaks.push((score, rc, off, pearson));
@@ -438,7 +441,8 @@ pub fn align_lyrics_to_audio(
             let mut oo = o0;
             while oo <= o1 {
                 let (raw_score, pearson) = evaluate_candidate(&stats, &sorted_intervals, rr, oo);
-                let prior = 0.002 * (rr - center_ratio).powi(2) + 0.0005 * ((oo as f64) / 10000.0).powi(2);
+                let prior =
+                    0.002 * (rr - center_ratio).powi(2) + 0.0005 * ((oo as f64) / 10000.0).powi(2);
                 medium_best.push((raw_score - prior, rr, oo, pearson));
                 oo += 25;
             }
@@ -454,7 +458,7 @@ pub fn align_lyrics_to_audio(
     let mut best_ratio = center_ratio;
     let mut best_offset = 0_i32;
 
-    for &( _, mr, moff, _) in medium_best.iter().take(2) {
+    for &(_, mr, moff, _) in medium_best.iter().take(2) {
         let r0 = (mr - 0.004).max(MIN_TEMPO_RATIO);
         let r1 = (mr + 0.004).min(MAX_TEMPO_RATIO);
         let o0 = (moff - 50).max(-offset_bound_ms);
@@ -465,7 +469,8 @@ pub fn align_lyrics_to_audio(
             let mut oo = o0;
             while oo <= o1 {
                 let (raw_score, pearson) = evaluate_candidate(&stats, &sorted_intervals, rr, oo);
-                let prior = 0.002 * (rr - center_ratio).powi(2) + 0.0005 * ((oo as f64) / 10000.0).powi(2);
+                let prior =
+                    0.002 * (rr - center_ratio).powi(2) + 0.0005 * ((oo as f64) / 10000.0).powi(2);
                 let score = raw_score - prior;
                 if score > best_score {
                     best_score = score;
@@ -486,7 +491,8 @@ pub fn align_lyrics_to_audio(
     let confidence = if best_pearson <= 0.05 {
         0.0
     } else {
-        (0.65 * best_pearson.clamp(0.0, 1.0) + 0.35 * (margin / 0.35).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        (0.65 * best_pearson.clamp(0.0, 1.0) + 0.35 * (margin / 0.35).clamp(0.0, 1.0))
+            .clamp(0.0, 1.0)
     };
 
     // Snap negligible deviation when confidence is meaningful and ratio is virtually 1.0x
@@ -532,14 +538,15 @@ mod tests {
                 continue;
             }
             let s_idx = ((start_audio_ms.max(0.0) / 1000.0) * sample_rate as f64) as usize;
-            let e_idx = (((end_audio_ms.min(track_duration_ms as f64)) / 1000.0) * sample_rate as f64)
+            let e_idx = (((end_audio_ms.min(track_duration_ms as f64)) / 1000.0)
+                * sample_rate as f64)
                 .min(total_samples as f64) as usize;
-            for i in s_idx..e_idx {
+            for (i, sample) in pcm.iter_mut().enumerate().take(e_idx).skip(s_idx) {
                 let t = i as f64 / sample_rate as f64;
                 let vocal = 0.45 * (2.0 * PI * 620.0 * t).sin()
                     + 0.30 * (2.0 * PI * 1350.0 * t).sin()
                     + 0.15 * (2.0 * PI * 2400.0 * t).sin();
-                pcm[i] += vocal as f32;
+                *sample += vocal as f32;
             }
         }
         pcm
@@ -593,8 +600,16 @@ mod tests {
             "expected offset_ms near -1500, got {:?}",
             res
         );
-        assert!(res.confidence >= 0.70, "expected high confidence, got {:?}", res);
-        assert!(elapsed.as_millis() < 250, "expected < 250ms execution, took {:?}", elapsed);
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:?}",
+            res
+        );
+        assert!(
+            elapsed.as_millis() < 250,
+            "expected < 250ms execution, took {:?}",
+            elapsed
+        );
     }
 
     #[test]
@@ -614,7 +629,11 @@ mod tests {
             "expected offset_ms near +1500, got {:?}",
             res
         );
-        assert!(res.confidence >= 0.70, "expected high confidence, got {:?}", res);
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:?}",
+            res
+        );
     }
 
     #[test]
@@ -635,7 +654,11 @@ mod tests {
             "expected offset_ms near 400, got {:?}",
             res
         );
-        assert!(res.confidence >= 0.70, "expected high confidence, got {:?}", res);
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:?}",
+            res
+        );
     }
 
     #[test]
@@ -655,7 +678,11 @@ mod tests {
             "expected offset_ms near 0, got {:?}",
             res
         );
-        assert!(res.confidence >= 0.70, "expected high confidence, got {:?}", res);
+        assert!(
+            res.confidence >= 0.70,
+            "expected high confidence, got {:?}",
+            res
+        );
     }
 
     #[test]
@@ -670,5 +697,31 @@ mod tests {
         let res_silent = align_lyrics_to_audio(&silent, 16_000, &intervals, 10_000, Some(0.85));
         assert_eq!(res_silent.tempo_ratio, 0.85);
         assert_eq!(res_silent.confidence, 0.0);
+    }
+
+    #[test]
+    fn malformed_tempo_hints_use_the_unconstrained_search() {
+        let intervals = base_lyric_intervals();
+        let duration_ms = 113_000;
+        let pcm = make_synthetic_track(1_000, duration_ms, &intervals, 1.48, 0);
+        let expected = align_lyrics_to_audio(&pcm, 1_000, &intervals, duration_ms, None);
+        assert!((expected.tempo_ratio - 1.48).abs() < 0.03, "{expected:?}");
+        for hint in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            assert_eq!(
+                align_lyrics_to_audio(&pcm, 1_000, &intervals, duration_ms, Some(hint)),
+                expected
+            );
+        }
+        for (sample, duration) in [(f32::NAN, duration_ms), (0.25, u32::MAX)] {
+            let result = align_lyrics_to_audio(&[sample; 100], 1_000, &intervals, duration, None);
+            assert_eq!(
+                result,
+                LyricsAlignResult {
+                    tempo_ratio: 1.0,
+                    offset_ms: 0,
+                    confidence: 0.0
+                }
+            );
+        }
     }
 }

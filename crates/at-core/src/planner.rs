@@ -359,8 +359,7 @@ fn plan_filter_ride(
         .min(available_ms)
         .max(min_fade_ms)
         .min(MAX_OVERLAP_MS);
-    let vocal_overlap =
-        vocal_clash_across(current, next, outgoing_anchor, incoming_cue, fade_ms);
+    let vocal_overlap = vocal_clash_across(current, next, outgoing_anchor, incoming_cue, fade_ms);
     filter_ride_plan(
         outgoing_anchor,
         incoming_cue,
