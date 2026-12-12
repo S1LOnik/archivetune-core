@@ -291,6 +291,54 @@ impl From<at_core::FlacIntegrityResult> for FlacIntegrityResult {
     }
 }
 
+#[napi(object, object_from_js = false)]
+pub struct FileAuditResult {
+    pub path: String,
+    pub report: Option<AcousticAuditResult>,
+    pub error: Option<String>,
+}
+
+#[napi(object, object_from_js = false)]
+pub struct BatchAuditResult {
+    pub results: Vec<FileAuditResult>,
+    pub genuine_hires: u32,
+    pub genuine_cd: u32,
+    pub upscaled_lossy: u32,
+    pub transcoded: u32,
+    pub high_quality_lossy: u32,
+    pub errors: u32,
+}
+
+/// Blocking batch audit. Run on a background thread for large libraries.
+#[napi]
+pub fn audit_files_batch(paths: Vec<String>, max_parallel: u32) -> BatchAuditResult {
+    let batch = at_core::audit_files_batch(&paths, max_parallel as usize);
+    let results = paths
+        .into_iter()
+        .zip(batch.results)
+        .map(|(path, result)| {
+            let (report, error) = match result {
+                Ok(report) => (Some(report.into()), None),
+                Err(error) => (None, Some(error)),
+            };
+            FileAuditResult {
+                path,
+                report,
+                error,
+            }
+        })
+        .collect();
+    BatchAuditResult {
+        results,
+        genuine_hires: batch.genuine_hires as u32,
+        genuine_cd: batch.genuine_cd as u32,
+        upscaled_lossy: batch.upscaled_lossy as u32,
+        transcoded: batch.transcoded as u32,
+        high_quality_lossy: batch.high_quality_lossy as u32,
+        errors: batch.errors as u32,
+    }
+}
+
 #[napi]
 pub fn audit_audio_file(path: String) -> Result<AcousticAuditResult> {
     let report = at_core::audit_audio_file(Path::new(&path)).map_err(audit_error)?;

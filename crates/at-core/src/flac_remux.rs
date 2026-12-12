@@ -359,7 +359,11 @@ fn parse_flac_frame_header(
             (v as u32) + 1
         }
         8..=15 => 256u32 << (block_size_code - 8),
-        _ => unreachable!(),
+        _ => {
+            return Err(RemuxError::CorruptContainer(
+                "Invalid FLAC block size code".into(),
+            ));
+        }
     };
 
     let sample_rate = match sample_rate_code {
@@ -666,7 +670,11 @@ fn decode_subframe(
                         4 * samples[i - 1] - 6 * samples[i - 2] + 4 * samples[i - 3]
                             - samples[i - 4]
                     }
-                    _ => unreachable!(),
+                    _ => {
+                        return Err(RemuxError::Decode(
+                            "Invalid FLAC fixed predictor order".into(),
+                        ));
+                    }
                 };
                 samples[i] = validate_sample(samples[i] + pred, effective_bps)?;
             }
@@ -852,6 +860,11 @@ fn parse_flac_metadata_blocks(bytes: &[u8]) -> Result<ParsedNativeFlac<'_>, Remu
                     ));
                 }
                 stream_info = Some(FlacStreamInfo::parse(payload)?);
+            }
+            4 if crate::embedded_lyrics::vorbis_comments(payload, 0).is_none() => {
+                return Err(RemuxError::CorruptContainer(
+                    "Invalid FLAC Vorbis comment lengths".into(),
+                ));
             }
             3 => {
                 if has_seektable || !payload.len().is_multiple_of(18) {
@@ -1379,7 +1392,8 @@ fn find_dfla_in_stsd(stsd_payload: &[u8]) -> Result<Option<DflaMetadata<'_>>, Re
     let info = &dfla.stream_info;
     let channels = u16::from_be_bytes([entry.payload[16], entry.payload[17]]);
     let bits = u16::from_be_bytes([entry.payload[18], entry.payload[19]]);
-    let rate_field = read_be_u32(entry.payload, 24).expect("validated fLaC entry length");
+    let rate_field =
+        read_be_u32(entry.payload, 24).ok_or_else(|| corrupt_mp4("Truncated fLaC sample rate"))?;
     let rate = rate_field >> 16;
     // The 16.16 field cannot represent higher rates exactly. ISO FLAC allows
     // an integer divisor of the actual rate, or 65535 as a fallback.
@@ -1574,7 +1588,8 @@ fn find_flac_dfla_in_moov(moov_payload: &[u8]) -> Result<Option<MoovTrackFlac<'_
                     return Err(corrupt_mp4("Invalid track defaults in MP4 trex box"));
                 }
                 if read_be_u32(trex.payload, 4) == Some(track_id) {
-                    trex_default_size = read_be_u32(trex.payload, 16).unwrap();
+                    trex_default_size = read_be_u32(trex.payload, 16)
+                        .ok_or_else(|| corrupt_mp4("Truncated trex sample size"))?;
                     break;
                 }
             }
@@ -1669,11 +1684,11 @@ struct TrackRun<'a> {
 }
 
 impl TrackRun<'_> {
-    fn sample_size(&self, index: usize) -> u32 {
+    fn sample_size(&self, index: usize) -> Option<u32> {
         if let Some((offset, stride, entries)) = self.sizes {
-            read_be_u32(entries, offset + index * stride).unwrap_or(0)
+            read_be_u32(entries, offset.checked_add(index.checked_mul(stride)?)?)
         } else {
-            self.default_size
+            Some(self.default_size)
         }
     }
 }
@@ -1824,8 +1839,14 @@ fn extract_flac_from_fmp4(bytes: &[u8]) -> Result<ExtractedFmp4Flac<'_>, RemuxEr
                     }
                     .ok_or_else(|| corrupt("Invalid trun data offset"))?;
 
+                    if run.count > bytes.len().saturating_sub(offset) {
+                        return Err(corrupt("MP4 sample count exceeds remaining bytes"));
+                    }
                     for index in 0..run.count {
-                        offset = push_sample(offset, run.sample_size(index))?;
+                        let size = run
+                            .sample_size(index)
+                            .ok_or_else(|| corrupt("Truncated trun sample size"))?;
+                        offset = push_sample(offset, size)?;
                     }
                     run_end = Some(offset);
                 }

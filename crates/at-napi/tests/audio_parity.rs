@@ -133,6 +133,24 @@ fn remux_audit_and_metadata_match_both_bindings() {
     );
 
     assert_audit_parity(&first_flac, "TRUE_LOSSLESS");
+    let paths = vec![first_flac.clone(), String::new(), input.clone()];
+    let desktop = node::audit_files_batch(paths.clone(), 2);
+    let android = ffi::audit_files_batch(paths.clone(), 2);
+    assert_eq!((desktop.genuine_cd, desktop.errors), (2, 1));
+    assert_eq!((android.genuine_cd, android.errors), (2, 1));
+    assert_eq!(desktop.results.len(), paths.len());
+    assert_eq!(android.results.len(), paths.len());
+    for ((a, b), path) in desktop.results.iter().zip(&android.results).zip(paths) {
+        assert_eq!(a.path, path);
+        assert_eq!(b.path, path);
+        assert_eq!(a.error, b.error);
+        assert_eq!(a.error.is_some(), path.is_empty());
+        assert_eq!(a.report.is_some(), !path.is_empty());
+        assert_eq!(
+            a.report.as_ref().map(|r| &r.verdict),
+            b.report.as_ref().map(|r| &r.verdict)
+        );
+    }
     let audit_input = dir.join("audit.m4a");
     for (cutoff, verdict) in [
         (18_500.0, "UPSCALED_LOSSY"),

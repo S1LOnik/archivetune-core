@@ -74,11 +74,17 @@ impl Spectrum {
     }
 
     pub fn transform(&mut self) -> Result<(), SpectrumError> {
+        if self.input.iter().any(|v| !v.is_finite()) {
+            return Err(SpectrumError::TransformFailed);
+        }
         self.plan
             .process_with_scratch(&mut self.input, &mut self.bins, &mut self.scratch)
             .map_err(|_| SpectrumError::TransformFailed)?;
         for (magnitude, bin) in self.magnitudes.iter_mut().zip(&self.bins) {
-            *magnitude = (bin.re * bin.re + bin.im * bin.im).sqrt();
+            *magnitude = bin.re.hypot(bin.im);
+            if !magnitude.is_finite() {
+                return Err(SpectrumError::TransformFailed);
+            }
         }
         Ok(())
     }
@@ -329,6 +335,9 @@ fn compute_averaged_db_spectrum(
         let norm_scale = 2.0 / f64::from(window_sum);
         for (i, c) in spectrum_buf.iter().enumerate() {
             let mag = f64::from(c.re).hypot(f64::from(c.im)) * norm_scale;
+            if !mag.is_finite() {
+                return Err(AuditError::InvalidInput("PCM caused FFT overflow".into()));
+            }
             power_accum[i] += mag * mag;
         }
     }
@@ -575,6 +584,68 @@ pub fn audit_audio_file(path: &Path) -> Result<AcousticAuditReport, AuditError> 
     audit_audio_bytes(&bytes)
 }
 
+/// Results correspond one-to-one to input paths, including duplicates.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BatchAuditReport {
+    pub results: Vec<Result<AcousticAuditReport, String>>,
+    pub genuine_hires: usize,
+    pub genuine_cd: usize,
+    pub upscaled_lossy: usize,
+    pub transcoded: usize,
+    pub high_quality_lossy: usize,
+    pub errors: usize,
+}
+
+/// Audit in input order with one to four concurrent decodes per batch, including
+/// the caller. Zero requests serial execution. Each decode can hold 64 Mi samples.
+/// True lossless above 16 bits or 48 kHz counts as hi-res, the rest as CD quality.
+pub fn audit_files_batch<P: AsRef<Path> + Sync>(
+    paths: &[P],
+    max_parallel: usize,
+) -> BatchAuditReport {
+    let mut batch = BatchAuditReport {
+        results: vec![Err(String::new()); paths.len()],
+        ..Default::default()
+    };
+    let workers = max_parallel.clamp(1, 4).min(paths.len());
+    let jobs = std::sync::Mutex::new(paths.iter().zip(&mut batch.results));
+    let work = || loop {
+        let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some((path, slot)) = job else { break };
+        *slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            audit_audio_file(path.as_ref())
+        }))
+        .map_err(|_| "Audio audit failed unexpectedly".to_string())
+        .and_then(|result| result.map_err(|error| error.to_string()));
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break; // The caller can drain the queue if threads are unavailable.
+            }
+        }
+        work();
+    });
+    for result in &batch.results {
+        match result {
+            Err(_) => batch.errors += 1,
+            Ok(report) => match report.verdict.as_str() {
+                VERDICT_TRUE_LOSSLESS if report.bit_depth > 16 || report.sample_rate > 48_000 => {
+                    batch.genuine_hires += 1
+                }
+                VERDICT_TRUE_LOSSLESS => batch.genuine_cd += 1,
+                VERDICT_UPSCALED_LOSSY => batch.upscaled_lossy += 1,
+                VERDICT_SUSPECTED_TRANSCODE => batch.transcoded += 1,
+                _ => batch.high_quality_lossy += 1,
+            },
+        }
+    }
+    batch
+}
+
 /// Build a 2D row-major dB-normalized STFT spectrogram directly from mono PCM samples.
 ///
 /// Row `0` is `max_freq_hz` (top) down to `row = height - 1` = `min_freq_hz` (bottom).
@@ -660,6 +731,9 @@ pub fn build_spectrogram_from_samples(
 
             for (intensity, c) in bin_intensities.iter_mut().zip(&spectrum_buf) {
                 let mag = (c.re * norm_scale).hypot(c.im * norm_scale);
+                if !mag.is_finite() {
+                    return Err(AuditError::InvalidInput("PCM caused FFT overflow".into()));
+                }
                 let db = 20.0 * mag.max(1e-6).log10();
                 let norm = ((db - min_db) / db_span).clamp(0.0, 1.0);
                 *intensity = (norm * 255.0).round() as u8;
@@ -735,6 +809,131 @@ pub fn build_spectrogram_from_file(
 mod audit_and_spectrogram_tests {
     use super::*;
     use crate::flac_remux::test_helpers::build_native_flac_from_i16;
+
+    #[test]
+    fn batch_preserves_order_duplicates_and_errors() {
+        assert_eq!(
+            audit_files_batch::<&str>(&[], 0),
+            BatchAuditReport::default()
+        );
+        let dir = std::env::temp_dir().join(format!("at-batch-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let paths = [
+            "cd", "bad", "low", "missing", "cd", "upscaled", "high", "mp3",
+        ]
+        .map(|name| dir.join(name));
+        for (index, rate, frequency) in [
+            (0, 44100, 21000.),
+            (2, 44100, 14000.),
+            (5, 44100, 18500.),
+            (6, 64000, 25000.),
+        ] {
+            let pcm: Vec<_> = synth_sine_mix(rate, 0.1, &[(frequency, 0.9)])
+                .into_iter()
+                .map(|x| (x * 32767.) as i16)
+                .collect();
+            fs::write(&paths[index], build_native_flac_from_i16(&pcm, rate, 1024)).unwrap();
+        }
+        fs::write(&paths[1], b"fLaC").unwrap();
+        let mut frame = vec![0; 1044];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0xe0, 0]);
+        fs::write(&paths[7], frame.repeat(3)).unwrap();
+        let serial = audit_files_batch(&paths, 0);
+        let parallel = audit_files_batch(&paths, usize::MAX);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(serial, parallel);
+        assert_eq!(serial.results.len(), paths.len());
+        assert_eq!(serial.results[0], serial.results[4]);
+        assert!(serial.results[1].is_err() && serial.results[3].is_err());
+        assert_eq!(serial.genuine_cd, 2);
+        assert_eq!(serial.genuine_hires, 1);
+        assert_eq!(serial.transcoded, 1);
+        assert_eq!(serial.upscaled_lossy, 1);
+        assert_eq!(serial.errors, 2);
+        assert_eq!(serial.high_quality_lossy, 1);
+    }
+
+    /// Run with --release -- --nocapture for timings. Only parity gates CI.
+    #[test]
+    fn benchmark_batch_audit() {
+        let path = std::env::temp_dir().join(format!("at-bench-{}.flac", std::process::id()));
+        let mut pcm = vec![0; 44100];
+        pcm[2048] = 30000;
+        fs::File::create_new(&path).unwrap();
+        fs::write(&path, build_native_flac_from_i16(&pcm, 44100, 1024)).unwrap();
+        let paths = [&path; 12];
+        let measure = |workers| {
+            let start = std::time::Instant::now();
+            let batch = audit_files_batch(&paths, workers);
+            eprintln!(
+                "12 one-second FLAC audits with {workers} workers took {:?}",
+                start.elapsed()
+            );
+            batch
+        };
+        let serial = measure(1);
+        let parallel = measure(4);
+        fs::remove_file(path).unwrap();
+        assert_eq!(serial.errors, 0);
+        assert_eq!(serial, parallel);
+    }
+
+    #[test]
+    fn rejects_empty_and_nonfinite_pcm_before_analysis() {
+        for samples in [&[][..], &[f32::NAN], &[f32::INFINITY], &[f32::NEG_INFINITY]] {
+            assert!(matches!(
+                analyze_acoustic_samples(samples, 44100, 16, 0, "PCM", "WAV"),
+                Err(AuditError::InvalidInput(_))
+            ));
+        }
+        let mut fft = Spectrum::new(512).unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            fft.input.fill(bad);
+            assert_eq!(fft.transform(), Err(SpectrumError::TransformFailed));
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_vorbis_identification_and_invalid_rates() {
+        let mut page = vec![0; 58];
+        page[..4].copy_from_slice(b"OggS");
+        page[26..28].copy_from_slice(&[1, 30]);
+        page[28..35].copy_from_slice(b"\x01vorbis");
+        page[39] = 2;
+        page[40..44].copy_from_slice(&44100u32.to_le_bytes());
+        page[56..58].copy_from_slice(&[0xb8, 1]);
+        assert_eq!(audit_audio_bytes(&page).unwrap().codec, "Vorbis");
+        for len in 16..30 {
+            page[27] = len as u8;
+            assert!(matches!(
+                audit_audio_bytes(&page[..28 + len]),
+                Err(AuditError::Decode(_))
+            ));
+        }
+        page[27] = 30;
+        for rate in [0, u32::MAX] {
+            page[40..44].copy_from_slice(&rate.to_le_bytes());
+            assert!(matches!(
+                audit_audio_bytes(&page),
+                Err(AuditError::Decode(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn truncated_lossless_headers_never_produce_a_verdict() {
+        let flac = build_native_flac_from_i16(&[1000; 64], 44100, 64);
+        let dash =
+            crate::flac_remux::test_helpers::build_synthetic_fmp4_flac(&[1000; 64], 44100, 64);
+        for bytes in [flac, dash] {
+            for end in 0..bytes.len() {
+                assert!(
+                    audit_audio_bytes(&bytes[..end]).is_err(),
+                    "Accepted prefix of length {end}"
+                );
+            }
+        }
+    }
 
     fn synth_sine_mix(sample_rate: u32, seconds: f32, freqs_amps: &[(f32, f32)]) -> Vec<f32> {
         let len = (sample_rate as f32 * seconds) as usize;

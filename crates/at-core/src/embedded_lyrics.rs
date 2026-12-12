@@ -638,15 +638,18 @@ pub(crate) fn vorbis_comments(bytes: &[u8], offset: usize) -> Option<impl Iterat
     let bytes = bytes.get(4..)?.get(vendor_len..)?;
     let count = read_le_u32(bytes, 0)? as usize;
     let mut entries = bytes.get(4..)?;
-    Some(
-        std::iter::from_fn(move || {
-            let len = read_le_u32(entries, 0)? as usize;
-            let (entry, rest) = entries.get(4..)?.split_at_checked(len)?;
-            entries = rest;
-            Some(entry)
-        })
-        .take(count),
-    )
+    if count > entries.len() / 4 {
+        return None;
+    }
+    let comments = std::iter::from_fn(move || {
+        let len = read_le_u32(entries, 0)? as usize;
+        let (entry, rest) = entries.get(4..)?.split_at_checked(len)?;
+        entries = rest;
+        Some(entry)
+    })
+    .take(count);
+    // Reject a truncated list before exposing any of its tags.
+    (comments.clone().count() == count).then_some(comments)
 }
 
 // ---------------------------------------------------------------------------
