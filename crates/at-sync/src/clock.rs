@@ -89,10 +89,18 @@ impl ClockSync {
     }
 
     pub fn local_to_server_ms(&self, local_ms: u64) -> u64 {
-        (local_ms as i128 + self.estimated_offset_ms() as i128).max(0) as u64
+        (local_ms as i128 + self.estimated_offset_ms() as i128).clamp(0, u64::MAX as i128) as u64
     }
 
     pub fn server_to_local_ms(&self, server_ms: u64) -> u64 {
-        (server_ms as i128 - self.estimated_offset_ms() as i128).max(0) as u64
+        (server_ms as i128 - self.estimated_offset_ms() as i128).clamp(0, u64::MAX as i128) as u64
     }
+}
+
+#[test]
+fn server_clock_saturates() {
+    let mut clock = ClockSync::default();
+    clock.record_ws_pong(0, 100, 0);
+    assert_eq!(clock.local_to_server_ms(u64::MAX), u64::MAX);
+    assert_eq!(clock.server_to_local_ms(1), 0);
 }
