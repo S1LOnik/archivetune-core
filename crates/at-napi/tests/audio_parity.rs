@@ -133,6 +133,99 @@ fn remux_audit_and_metadata_match_both_bindings() {
     );
 
     assert_audit_parity(&first_flac, "TRUE_LOSSLESS");
+    let paths = vec![first_flac.clone(), String::new(), input.clone()];
+    let desktop = node::audit_files_batch(paths.clone(), 2);
+    let android = ffi::audit_files_batch(paths.clone(), 2);
+    assert_eq!((desktop.genuine_cd, desktop.errors), (2, 1));
+    assert_eq!((android.genuine_cd, android.errors), (2, 1));
+    assert_eq!(desktop.results.len(), paths.len());
+    assert_eq!(android.results.len(), paths.len());
+    for ((a, b), path) in desktop.results.iter().zip(&android.results).zip(&paths) {
+        assert_eq!(&a.path, path);
+        assert_eq!(&b.path, path);
+        assert_eq!(a.error, b.error);
+        assert_eq!(a.error.is_some(), path.is_empty());
+        assert_eq!(a.report.is_some(), !path.is_empty());
+        assert_eq!(
+            a.report.as_ref().map(|r| &r.verdict),
+            b.report.as_ref().map(|r| &r.verdict)
+        );
+    }
+
+    // Bounded batch audit + summary parity (including truncation & error isolation)
+    let bounded_desktop = node::audit_files_batch_bounded(paths.clone(), 2);
+    let bounded_android = ffi::audit_files_batch_bounded(paths.clone(), 2);
+    assert_eq!(bounded_desktop.requested_files, 3);
+    assert_eq!(bounded_desktop.processed_files, 2);
+    assert_eq!(bounded_desktop.truncated_files, 1);
+    assert_eq!(bounded_desktop.applied_max_files, 2);
+    assert_eq!(bounded_android.requested_files, 3);
+    assert_eq!(bounded_android.processed_files, 2);
+    assert_eq!(bounded_android.truncated_files, 1);
+    assert_eq!(bounded_android.applied_max_files, 2);
+    assert_eq!(bounded_desktop.summary.total_tracks, 2);
+    assert_eq!(bounded_desktop.summary.failed_count, 1);
+    assert_eq!(bounded_desktop.summary.authentic_lossless, 1);
+    assert_eq!(bounded_android.summary.total_tracks, 2);
+    assert_eq!(bounded_android.summary.failed_count, 1);
+    assert_eq!(bounded_android.summary.authentic_lossless, 1);
+    assert!((bounded_desktop.summary.genuine_lossless_ratio - 0.5).abs() < 1e-12);
+    assert!((bounded_android.summary.genuine_lossless_ratio - 0.5).abs() < 1e-12);
+    assert_eq!(
+        bounded_desktop.summary.median_cutoff_hz,
+        bounded_android.summary.median_cutoff_hz
+    );
+
+    let full_desktop = node::audit_files_batch_bounded(paths.clone(), 16);
+    let full_android = ffi::audit_files_batch_bounded(paths, 16);
+    let summarized_desktop = node::summarize_audit_results(full_desktop.entries.clone());
+    let summarized_android = ffi::summarize_audit_results(full_android.entries.clone());
+    assert_eq!(summarized_desktop.total_tracks, 3);
+    assert_eq!(summarized_desktop.authentic_lossless, 2);
+    assert_eq!(summarized_desktop.failed_count, 1);
+    assert_eq!(summarized_android.total_tracks, 3);
+    assert_eq!(summarized_android.authentic_lossless, 2);
+    assert_eq!(summarized_android.failed_count, 1);
+    assert_eq!(
+        summarized_desktop.min_cutoff_hz,
+        full_desktop.summary.min_cutoff_hz
+    );
+    assert_eq!(
+        summarized_desktop.max_cutoff_hz,
+        full_desktop.summary.max_cutoff_hz
+    );
+    assert_eq!(
+        summarized_desktop.median_cutoff_hz,
+        full_desktop.summary.median_cutoff_hz
+    );
+
+    let reports_desktop: Vec<_> = full_desktop
+        .entries
+        .into_iter()
+        .filter_map(|entry| entry.report)
+        .collect();
+    let reports_android: Vec<_> = full_android
+        .entries
+        .into_iter()
+        .filter_map(|entry| entry.report)
+        .collect();
+    let report_summary_desktop = node::summarize_audit_reports(reports_desktop);
+    let report_summary_android = ffi::summarize_audit_reports(reports_android);
+    assert_eq!(report_summary_desktop.total_tracks, 2);
+    assert_eq!(report_summary_android.total_tracks, 2);
+    assert_eq!(
+        report_summary_desktop.median_cutoff_hz,
+        report_summary_android.median_cutoff_hz
+    );
+
+    let empty_desktop = node::summarize_audit_results(Vec::new());
+    let empty_android = ffi::summarize_audit_results(Vec::new());
+    assert_eq!(empty_desktop.total_tracks, 0);
+    assert_eq!(empty_desktop.genuine_lossless_ratio, 0.0);
+    assert_eq!(empty_desktop.median_cutoff_hz, None);
+    assert_eq!(empty_android.total_tracks, 0);
+    assert_eq!(empty_android.genuine_lossless_ratio, 0.0);
+    assert_eq!(empty_android.median_cutoff_hz, None);
     let audit_input = dir.join("audit.m4a");
     for (cutoff, verdict) in [
         (18_500.0, "UPSCALED_LOSSY"),

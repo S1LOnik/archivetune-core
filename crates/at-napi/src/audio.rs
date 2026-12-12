@@ -59,7 +59,8 @@ impl From<at_core::SpectrogramData> for SpectrogramData {
     }
 }
 
-#[napi(object, object_from_js = false)]
+#[napi(object)]
+#[derive(Clone)]
 pub struct AcousticAuditResult {
     pub verdict: String,
     pub cutoff_hz: f32,
@@ -79,6 +80,27 @@ pub struct AcousticAuditResult {
 
 impl From<at_core::AcousticAuditReport> for AcousticAuditResult {
     fn from(v: at_core::AcousticAuditReport) -> Self {
+        Self {
+            verdict: v.verdict,
+            cutoff_hz: v.cutoff_hz,
+            roll_off_hz: v.roll_off_hz,
+            nyquist_hz: v.nyquist_hz,
+            high_band_energy_ratio: v.high_band_energy_ratio,
+            sample_rate: v.sample_rate,
+            bit_depth: v.bit_depth,
+            bitrate_kbps: v.bitrate_kbps,
+            codec: v.codec,
+            container: v.container,
+            is_true_lossless: v.is_true_lossless,
+            confidence: v.confidence,
+            reason: v.reason,
+            summary: v.summary,
+        }
+    }
+}
+
+impl From<AcousticAuditResult> for at_core::AcousticAuditReport {
+    fn from(v: AcousticAuditResult) -> Self {
         Self {
             verdict: v.verdict,
             cutoff_hz: v.cutoff_hz,
@@ -289,6 +311,150 @@ impl From<at_core::FlacIntegrityResult> for FlacIntegrityResult {
             error_message: v.error_message,
         }
     }
+}
+
+#[napi(object)]
+#[derive(Clone)]
+pub struct FileAuditResult {
+    pub path: String,
+    pub report: Option<AcousticAuditResult>,
+    pub error: Option<String>,
+}
+
+impl From<at_core::FileAuditEntry> for FileAuditResult {
+    fn from(v: at_core::FileAuditEntry) -> Self {
+        Self {
+            path: v.path,
+            report: v.report.map(Into::into),
+            error: v.error,
+        }
+    }
+}
+
+impl From<FileAuditResult> for at_core::FileAuditEntry {
+    fn from(v: FileAuditResult) -> Self {
+        Self {
+            path: v.path,
+            report: v.report.map(Into::into),
+            error: v.error,
+        }
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct BatchAuditSummary {
+    pub total_tracks: u32,
+    pub authentic_lossless: u32,
+    pub upsampled_or_transcoded: u32,
+    pub lossy_or_downgraded: u32,
+    pub inconclusive: u32,
+    pub failed_count: u32,
+    pub genuine_lossless_ratio: f64,
+    pub min_cutoff_hz: Option<f32>,
+    pub max_cutoff_hz: Option<f32>,
+    pub median_cutoff_hz: Option<f32>,
+}
+
+impl From<at_core::BatchAuditSummary> for BatchAuditSummary {
+    fn from(v: at_core::BatchAuditSummary) -> Self {
+        Self {
+            total_tracks: u32::try_from(v.total_tracks).unwrap_or(u32::MAX),
+            authentic_lossless: u32::try_from(v.authentic_lossless).unwrap_or(u32::MAX),
+            upsampled_or_transcoded: u32::try_from(v.upsampled_or_transcoded).unwrap_or(u32::MAX),
+            lossy_or_downgraded: u32::try_from(v.lossy_or_downgraded).unwrap_or(u32::MAX),
+            inconclusive: u32::try_from(v.inconclusive).unwrap_or(u32::MAX),
+            failed_count: u32::try_from(v.failed_count).unwrap_or(u32::MAX),
+            genuine_lossless_ratio: v.genuine_lossless_ratio,
+            min_cutoff_hz: v.min_cutoff_hz,
+            max_cutoff_hz: v.max_cutoff_hz,
+            median_cutoff_hz: v.median_cutoff_hz,
+        }
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct BoundedBatchAuditResult {
+    pub entries: Vec<FileAuditResult>,
+    pub summary: BatchAuditSummary,
+    pub requested_files: u32,
+    pub processed_files: u32,
+    pub truncated_files: u32,
+    pub applied_max_files: u32,
+}
+
+impl From<at_core::BoundedBatchAuditReport> for BoundedBatchAuditResult {
+    fn from(v: at_core::BoundedBatchAuditReport) -> Self {
+        Self {
+            entries: v.entries.into_iter().map(Into::into).collect(),
+            summary: v.summary.into(),
+            requested_files: u32::try_from(v.requested_files).unwrap_or(u32::MAX),
+            processed_files: u32::try_from(v.processed_files).unwrap_or(u32::MAX),
+            truncated_files: u32::try_from(v.truncated_files).unwrap_or(u32::MAX),
+            applied_max_files: u32::try_from(v.applied_max_files).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct BatchAuditResult {
+    pub results: Vec<FileAuditResult>,
+    pub genuine_hires: u32,
+    pub genuine_cd: u32,
+    pub upscaled_lossy: u32,
+    pub transcoded: u32,
+    pub high_quality_lossy: u32,
+    pub errors: u32,
+}
+
+/// Blocking batch audit. Run on a background thread for large libraries.
+#[napi]
+pub fn audit_files_batch(paths: Vec<String>, max_parallel: u32) -> BatchAuditResult {
+    let batch = at_core::audit_files_batch(&paths, max_parallel as usize);
+    let results = paths
+        .into_iter()
+        .zip(batch.results)
+        .map(|(path, result)| {
+            let (report, error) = match result {
+                Ok(report) => (Some(report.into()), None),
+                Err(error) => (None, Some(error)),
+            };
+            FileAuditResult {
+                path,
+                report,
+                error,
+            }
+        })
+        .collect();
+    BatchAuditResult {
+        results,
+        genuine_hires: batch.genuine_hires as u32,
+        genuine_cd: batch.genuine_cd as u32,
+        upscaled_lossy: batch.upscaled_lossy as u32,
+        transcoded: batch.transcoded as u32,
+        high_quality_lossy: batch.high_quality_lossy as u32,
+        errors: batch.errors as u32,
+    }
+}
+
+/// Bounded blocking batch audit enforcing `max_files` and isolating per-file errors.
+#[napi]
+pub fn audit_files_batch_bounded(paths: Vec<String>, max_files: u32) -> BoundedBatchAuditResult {
+    at_core::audit_files_batch_bounded(&paths, max_files as usize).into()
+}
+
+/// Aggregate per-file batch audit outcomes into deterministic summary statistics.
+#[napi]
+pub fn summarize_audit_results(results: Vec<FileAuditResult>) -> BatchAuditSummary {
+    let entries: Vec<at_core::FileAuditEntry> = results.into_iter().map(Into::into).collect();
+    at_core::summarize_file_audit_entries(&entries).into()
+}
+
+/// Aggregate successful acoustic audit reports into deterministic summary statistics.
+#[napi]
+pub fn summarize_audit_reports(reports: Vec<AcousticAuditResult>) -> BatchAuditSummary {
+    let core_reports: Vec<at_core::AcousticAuditReport> =
+        reports.into_iter().map(Into::into).collect();
+    at_core::summarize_audit_reports(&core_reports).into()
 }
 
 #[napi]

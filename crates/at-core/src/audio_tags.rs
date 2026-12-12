@@ -746,10 +746,18 @@ fn parse_ogg(data: &[u8]) -> Option<AudioTagMetadata> {
         }
         let pkt = &data[body_start..body_end];
 
-        if pkt.starts_with(b"\x01vorbis") && pkt.len() >= 16 {
+        if pkt.starts_with(b"\x01vorbis") {
+            // The complete Vorbis identification header includes the framing bit.
+            if pkt.len() < 30 || pkt[7..11] != [0; 4] || pkt[11] == 0 || pkt[29] & 1 == 0 {
+                return None;
+            }
+            let rate = i32::try_from(read_le_u32(&pkt[12..16])?).ok()?;
+            if rate == 0 {
+                return None;
+            }
             meta.container = "ogg-vorbis";
             meta.channels = Some(pkt[11] as i32);
-            meta.sample_rate = read_le_u32(&pkt[12..16]).map(|v| v as i32);
+            meta.sample_rate = Some(rate);
         } else if pkt.starts_with(b"\x03vorbis") && pkt.len() > 7 {
             apply_vorbis_comment(&pkt[7..], &mut meta);
         } else if pkt.starts_with(b"OpusHead") && pkt.len() >= 19 {
@@ -1418,6 +1426,13 @@ struct ExtraTags {
     flac_picture_dims: Option<(u32, u32)>,
 }
 
+fn parse_replaygain_peak(raw: &str) -> Option<f32> {
+    raw.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
 fn apply_extra_kv(key: &str, value: &str, extra: &mut ExtraTags) {
     let Some(cleaned) = sanitize_tag_text(value) else {
         return;
@@ -1434,22 +1449,21 @@ fn apply_extra_kv(key: &str, value: &str, extra: &mut ExtraTags) {
         "REPLAYGAIN_TRACK_GAIN" => {
             if let Some(gain_db) = parse_float_db(&cleaned) {
                 extra.integrated_lufs.get_or_insert(-18.0 - gain_db);
+                extra.rg_track_gain.get_or_insert(cleaned);
             }
-            extra.rg_track_gain.get_or_insert(cleaned);
         }
         "REPLAYGAIN_TRACK_PEAK" => {
-            if let Ok(lin) = cleaned.parse::<f32>()
-                && lin > 0.0
-                && lin.is_finite()
-            {
-                extra.true_peak_db.get_or_insert(20.0 * lin.log10());
+            if let Some(lin) = parse_replaygain_peak(&cleaned) {
+                if lin > 0.0 {
+                    extra.true_peak_db.get_or_insert(20.0 * lin.log10());
+                }
+                extra.rg_track_peak.get_or_insert(cleaned);
             }
-            extra.rg_track_peak.get_or_insert(cleaned);
         }
-        "REPLAYGAIN_ALBUM_GAIN" => {
+        "REPLAYGAIN_ALBUM_GAIN" if parse_float_db(&cleaned).is_some() => {
             extra.rg_album_gain.get_or_insert(cleaned);
         }
-        "REPLAYGAIN_ALBUM_PEAK" => {
+        "REPLAYGAIN_ALBUM_PEAK" if parse_replaygain_peak(&cleaned).is_some() => {
             extra.rg_album_peak.get_or_insert(cleaned);
         }
         "LUFS" | "INTEGRATED_LUFS" | "REPLAYGAIN_TRACK_LOUDNESS" => {
@@ -1958,6 +1972,22 @@ pub fn write_flac_metadata_bytes<'a>(
         ("TRUE_PEAK", &spec.true_peak),
         ("LYRICS", &spec.plain_lyrics),
     ] {
+        if let Some(raw) = value.as_deref().filter(|s| !s.trim().is_empty()) {
+            let invalid = match key {
+                "REPLAYGAIN_TRACK_GAIN" | "REPLAYGAIN_ALBUM_GAIN" | "LUFS" | "TRUE_PEAK" => {
+                    parse_float_db(raw).is_none()
+                }
+                "REPLAYGAIN_TRACK_PEAK" | "REPLAYGAIN_ALBUM_PEAK" => {
+                    parse_replaygain_peak(raw).is_none()
+                }
+                _ => false,
+            };
+            if invalid {
+                return Err(MetadataError::InvalidFlac(format!(
+                    "Invalid numeric value for {key}"
+                )));
+            }
+        }
         set_comment(key, &[], value.as_deref().map(Cow::Borrowed));
     }
     for (key, aliases, value) in [
@@ -2157,6 +2187,8 @@ mod round_trip_tests {
             "title=夜の歌 🎶".as_bytes(),
             "SYNCEDLYRICS=[00:01.00]夜の歌".as_bytes(),
             "UNSYNCEDLYRICS=夜の歌".as_bytes(),
+            b"REPLAYGAIN_TRACK_GAIN=NaN dB",
+            b"REPLAYGAIN_TRACK_PEAK=inf",
             b"R128_TRACK_GAIN=NaN",
             b"R128_TRACK_GAIN=32768",
             b"R128_TRACK_GAIN=-256",
@@ -2180,6 +2212,31 @@ mod round_trip_tests {
         assert_eq!(rich.plain_lyrics.as_deref(), Some("夜の歌"));
         assert_eq!(rich.replaygain_track_gain.as_deref(), Some("-1.00 dB"));
         assert_eq!(rich.integrated_lufs, Some(-22.0));
+        assert_eq!(rich.replaygain_track_peak, None);
+        assert_eq!(rich.true_peak_db, None);
+    }
+
+    #[test]
+    fn rejects_invalid_replaygain_writes_and_truncated_comment_lists() {
+        let mut flac = test_helpers::build_native_flac_from_i16(&[123; 64], 44100, 64);
+        for value in ["NaN", "-inf", "1e90", "-1"] {
+            let spec = FlacMetadataWriteSpec {
+                replaygain_album_peak: Some(value.into()),
+                ..Default::default()
+            };
+            assert!(matches!(
+                write_flac_metadata_bytes(&flac, &spec),
+                Err(MetadataError::InvalidFlac(_))
+            ));
+        }
+        flac[4] &= 0x7f;
+        flac.truncate(42);
+        let comments = b"\0\0\0\0\x02\0\0\0\x03\0\0\0A=B\xff\xff\xff\xff";
+        write_flac_block(&mut flac, 4, true, comments);
+        assert!(matches!(
+            write_flac_metadata_bytes(&flac, &Default::default()),
+            Err(MetadataError::InvalidFlac(_))
+        ));
     }
 
     #[test]

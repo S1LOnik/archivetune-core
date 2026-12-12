@@ -74,11 +74,17 @@ impl Spectrum {
     }
 
     pub fn transform(&mut self) -> Result<(), SpectrumError> {
+        if self.input.iter().any(|v| !v.is_finite()) {
+            return Err(SpectrumError::TransformFailed);
+        }
         self.plan
             .process_with_scratch(&mut self.input, &mut self.bins, &mut self.scratch)
             .map_err(|_| SpectrumError::TransformFailed)?;
         for (magnitude, bin) in self.magnitudes.iter_mut().zip(&self.bins) {
-            *magnitude = (bin.re * bin.re + bin.im * bin.im).sqrt();
+            *magnitude = bin.re.hypot(bin.im);
+            if !magnitude.is_finite() {
+                return Err(SpectrumError::TransformFailed);
+            }
         }
         Ok(())
     }
@@ -329,6 +335,9 @@ fn compute_averaged_db_spectrum(
         let norm_scale = 2.0 / f64::from(window_sum);
         for (i, c) in spectrum_buf.iter().enumerate() {
             let mag = f64::from(c.re).hypot(f64::from(c.im)) * norm_scale;
+            if !mag.is_finite() {
+                return Err(AuditError::InvalidInput("PCM caused FFT overflow".into()));
+            }
             power_accum[i] += mag * mag;
         }
     }
@@ -575,6 +584,250 @@ pub fn audit_audio_file(path: &Path) -> Result<AcousticAuditReport, AuditError> 
     audit_audio_bytes(&bytes)
 }
 
+/// Hard upper bound enforced by [`audit_files_batch_bounded`] regardless of requested cap.
+pub const MAX_BATCH_AUDIT_FILES: usize = 4096;
+/// Recommended default file limit for bounded batch acoustic audits.
+pub const DEFAULT_MAX_BATCH_AUDIT_FILES: usize = 1024;
+
+/// Aggregated deterministic statistics across a batch of acoustic audit outcomes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BatchAuditSummary {
+    pub total_tracks: usize,
+    pub authentic_lossless: usize,
+    pub upsampled_or_transcoded: usize,
+    pub lossy_or_downgraded: usize,
+    pub inconclusive: usize,
+    pub failed_count: usize,
+    /// Fraction of `total_tracks` verified as authentic lossless (`0.0..=1.0`, `0.0` on empty).
+    pub genuine_lossless_ratio: f64,
+    pub min_cutoff_hz: Option<f32>,
+    pub max_cutoff_hz: Option<f32>,
+    pub median_cutoff_hz: Option<f32>,
+}
+
+/// Per-file outcome produced by [`audit_files_batch_bounded`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FileAuditEntry {
+    pub path: String,
+    pub report: Option<AcousticAuditReport>,
+    pub error: Option<String>,
+}
+
+/// Bounded batch audit output containing isolated per-file entries and batch stats.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoundedBatchAuditReport {
+    pub entries: Vec<FileAuditEntry>,
+    pub summary: BatchAuditSummary,
+    pub requested_files: usize,
+    pub processed_files: usize,
+    pub truncated_files: usize,
+    pub applied_max_files: usize,
+}
+
+/// Results correspond one-to-one to input paths, including duplicates.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BatchAuditReport {
+    pub results: Vec<Result<AcousticAuditReport, String>>,
+    pub genuine_hires: usize,
+    pub genuine_cd: usize,
+    pub upscaled_lossy: usize,
+    pub transcoded: usize,
+    pub high_quality_lossy: usize,
+    pub errors: usize,
+}
+
+impl BatchAuditReport {
+    /// Compute aggregated verdict counts and cutoff statistics for this batch.
+    pub fn summarize(&self) -> BatchAuditSummary {
+        summarize_audit_results(&self.results)
+    }
+}
+
+fn summarize_audit_iter<'a, I>(items: I) -> BatchAuditSummary
+where
+    I: Iterator<Item = Option<&'a AcousticAuditReport>>,
+{
+    let mut total_tracks = 0usize;
+    let mut authentic_lossless = 0usize;
+    let mut upsampled_or_transcoded = 0usize;
+    let mut lossy_or_downgraded = 0usize;
+    let mut inconclusive = 0usize;
+    let mut failed_count = 0usize;
+    let mut cutoffs = Vec::new();
+
+    for item in items {
+        total_tracks += 1;
+        let Some(report) = item else {
+            failed_count += 1;
+            continue;
+        };
+        match report.verdict.as_str() {
+            VERDICT_TRUE_LOSSLESS => authentic_lossless += 1,
+            VERDICT_UPSCALED_LOSSY | VERDICT_SUSPECTED_TRANSCODE => upsampled_or_transcoded += 1,
+            VERDICT_HIGH_QUALITY_LOSSY => lossy_or_downgraded += 1,
+            _ => inconclusive += 1,
+        }
+        if report.cutoff_hz.is_finite() {
+            cutoffs.push(if report.cutoff_hz == 0.0 {
+                0.0
+            } else {
+                report.cutoff_hz
+            });
+        }
+    }
+
+    cutoffs.sort_by(f32::total_cmp);
+
+    let (min_cutoff_hz, max_cutoff_hz, median_cutoff_hz) = if cutoffs.is_empty() {
+        (None, None, None)
+    } else {
+        let len = cutoffs.len();
+        let median = if len % 2 == 1 {
+            cutoffs[len / 2]
+        } else {
+            let mid = len / 2;
+            ((cutoffs[mid - 1] as f64 + cutoffs[mid] as f64) * 0.5) as f32
+        };
+        (Some(cutoffs[0]), Some(cutoffs[len - 1]), Some(median))
+    };
+
+    let genuine_lossless_ratio = if total_tracks == 0 {
+        0.0
+    } else {
+        (authentic_lossless as f64 / total_tracks as f64).clamp(0.0, 1.0)
+    };
+
+    BatchAuditSummary {
+        total_tracks,
+        authentic_lossless,
+        upsampled_or_transcoded,
+        lossy_or_downgraded,
+        inconclusive,
+        failed_count,
+        genuine_lossless_ratio,
+        min_cutoff_hz,
+        max_cutoff_hz,
+        median_cutoff_hz,
+    }
+}
+
+/// Aggregate a slice of per-file `Result` audit outcomes into deterministic batch stats.
+pub fn summarize_audit_results(
+    results: &[Result<AcousticAuditReport, String>],
+) -> BatchAuditSummary {
+    summarize_audit_iter(results.iter().map(|res| res.as_ref().ok()))
+}
+
+/// Aggregate a slice of successful [`AcousticAuditReport`] values into deterministic batch stats.
+pub fn summarize_audit_reports(reports: &[AcousticAuditReport]) -> BatchAuditSummary {
+    summarize_audit_iter(reports.iter().map(Some))
+}
+
+/// Aggregate a slice of [`FileAuditEntry`] items into deterministic batch stats.
+pub fn summarize_file_audit_entries(entries: &[FileAuditEntry]) -> BatchAuditSummary {
+    summarize_audit_iter(entries.iter().map(|entry| entry.report.as_ref()))
+}
+
+fn run_batch_workers<P: AsRef<Path> + Sync>(
+    paths: &[P],
+    max_parallel: usize,
+) -> Vec<Result<AcousticAuditReport, String>> {
+    let mut results = vec![Err(String::new()); paths.len()];
+    let workers = max_parallel.clamp(1, 4).min(paths.len());
+    let jobs = std::sync::Mutex::new(paths.iter().zip(&mut results));
+    let work = || loop {
+        let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some((path, slot)) = job else { break };
+        *slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            audit_audio_file(path.as_ref())
+        }))
+        .map_err(|_| "Audio audit failed unexpectedly".to_string())
+        .and_then(|result| result.map_err(|error| error.to_string()));
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break; // The caller can drain the queue if threads are unavailable.
+            }
+        }
+        work();
+    });
+    results
+}
+
+/// Audit in input order with one to four concurrent decodes per batch, including
+/// the caller. Zero requests serial execution. Each decode can hold 64 Mi samples.
+/// True lossless above 16 bits or 48 kHz counts as hi-res, the rest as CD quality.
+pub fn audit_files_batch<P: AsRef<Path> + Sync>(
+    paths: &[P],
+    max_parallel: usize,
+) -> BatchAuditReport {
+    let results = run_batch_workers(paths, max_parallel);
+    let mut batch = BatchAuditReport {
+        results,
+        ..Default::default()
+    };
+    for result in &batch.results {
+        match result {
+            Err(_) => batch.errors += 1,
+            Ok(report) => match report.verdict.as_str() {
+                VERDICT_TRUE_LOSSLESS if report.bit_depth > 16 || report.sample_rate > 48_000 => {
+                    batch.genuine_hires += 1
+                }
+                VERDICT_TRUE_LOSSLESS => batch.genuine_cd += 1,
+                VERDICT_UPSCALED_LOSSY => batch.upscaled_lossy += 1,
+                VERDICT_SUSPECTED_TRANSCODE => batch.transcoded += 1,
+                _ => batch.high_quality_lossy += 1,
+            },
+        }
+    }
+    batch
+}
+
+/// Audit up to `max_files.min(MAX_BATCH_AUDIT_FILES)` files in input order, isolating
+/// missing, corrupt, or unsupported files into structured per-file error entries.
+pub fn audit_files_batch_bounded<P: AsRef<Path> + Sync>(
+    paths: &[P],
+    max_files: usize,
+) -> BoundedBatchAuditReport {
+    let applied_max_files = max_files.min(MAX_BATCH_AUDIT_FILES);
+    let requested_files = paths.len();
+    let bounded_paths = &paths[..requested_files.min(applied_max_files)];
+    let raw_results = run_batch_workers(bounded_paths, 4);
+
+    let entries: Vec<FileAuditEntry> = bounded_paths
+        .iter()
+        .zip(raw_results)
+        .map(|(path, result)| {
+            let (report, error) = match result {
+                Ok(report) => (Some(report), None),
+                Err(error) => (None, Some(error)),
+            };
+            FileAuditEntry {
+                path: path.as_ref().to_string_lossy().into_owned(),
+                report,
+                error,
+            }
+        })
+        .collect();
+
+    let summary = summarize_file_audit_entries(&entries);
+    let processed_files = entries.len();
+    let truncated_files = requested_files.saturating_sub(processed_files);
+
+    BoundedBatchAuditReport {
+        entries,
+        summary,
+        requested_files,
+        processed_files,
+        truncated_files,
+        applied_max_files,
+    }
+}
+
 /// Build a 2D row-major dB-normalized STFT spectrogram directly from mono PCM samples.
 ///
 /// Row `0` is `max_freq_hz` (top) down to `row = height - 1` = `min_freq_hz` (bottom).
@@ -660,6 +913,9 @@ pub fn build_spectrogram_from_samples(
 
             for (intensity, c) in bin_intensities.iter_mut().zip(&spectrum_buf) {
                 let mag = (c.re * norm_scale).hypot(c.im * norm_scale);
+                if !mag.is_finite() {
+                    return Err(AuditError::InvalidInput("PCM caused FFT overflow".into()));
+                }
                 let db = 20.0 * mag.max(1e-6).log10();
                 let norm = ((db - min_db) / db_span).clamp(0.0, 1.0);
                 *intensity = (norm * 255.0).round() as u8;
@@ -735,6 +991,131 @@ pub fn build_spectrogram_from_file(
 mod audit_and_spectrogram_tests {
     use super::*;
     use crate::flac_remux::test_helpers::build_native_flac_from_i16;
+
+    #[test]
+    fn batch_preserves_order_duplicates_and_errors() {
+        assert_eq!(
+            audit_files_batch::<&str>(&[], 0),
+            BatchAuditReport::default()
+        );
+        let dir = std::env::temp_dir().join(format!("at-batch-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let paths = [
+            "cd", "bad", "low", "missing", "cd", "upscaled", "high", "mp3",
+        ]
+        .map(|name| dir.join(name));
+        for (index, rate, frequency) in [
+            (0, 44100, 21000.),
+            (2, 44100, 14000.),
+            (5, 44100, 18500.),
+            (6, 64000, 25000.),
+        ] {
+            let pcm: Vec<_> = synth_sine_mix(rate, 0.1, &[(frequency, 0.9)])
+                .into_iter()
+                .map(|x| (x * 32767.) as i16)
+                .collect();
+            fs::write(&paths[index], build_native_flac_from_i16(&pcm, rate, 1024)).unwrap();
+        }
+        fs::write(&paths[1], b"fLaC").unwrap();
+        let mut frame = vec![0; 1044];
+        frame[..4].copy_from_slice(&[0xff, 0xfb, 0xe0, 0]);
+        fs::write(&paths[7], frame.repeat(3)).unwrap();
+        let serial = audit_files_batch(&paths, 0);
+        let parallel = audit_files_batch(&paths, usize::MAX);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(serial, parallel);
+        assert_eq!(serial.results.len(), paths.len());
+        assert_eq!(serial.results[0], serial.results[4]);
+        assert!(serial.results[1].is_err() && serial.results[3].is_err());
+        assert_eq!(serial.genuine_cd, 2);
+        assert_eq!(serial.genuine_hires, 1);
+        assert_eq!(serial.transcoded, 1);
+        assert_eq!(serial.upscaled_lossy, 1);
+        assert_eq!(serial.errors, 2);
+        assert_eq!(serial.high_quality_lossy, 1);
+    }
+
+    /// Run with --release -- --nocapture for timings. Only parity gates CI.
+    #[test]
+    fn benchmark_batch_audit() {
+        let path = std::env::temp_dir().join(format!("at-bench-{}.flac", std::process::id()));
+        let mut pcm = vec![0; 44100];
+        pcm[2048] = 30000;
+        fs::File::create_new(&path).unwrap();
+        fs::write(&path, build_native_flac_from_i16(&pcm, 44100, 1024)).unwrap();
+        let paths = [&path; 12];
+        let measure = |workers| {
+            let start = std::time::Instant::now();
+            let batch = audit_files_batch(&paths, workers);
+            eprintln!(
+                "12 one-second FLAC audits with {workers} workers took {:?}",
+                start.elapsed()
+            );
+            batch
+        };
+        let serial = measure(1);
+        let parallel = measure(4);
+        fs::remove_file(path).unwrap();
+        assert_eq!(serial.errors, 0);
+        assert_eq!(serial, parallel);
+    }
+
+    #[test]
+    fn rejects_empty_and_nonfinite_pcm_before_analysis() {
+        for samples in [&[][..], &[f32::NAN], &[f32::INFINITY], &[f32::NEG_INFINITY]] {
+            assert!(matches!(
+                analyze_acoustic_samples(samples, 44100, 16, 0, "PCM", "WAV"),
+                Err(AuditError::InvalidInput(_))
+            ));
+        }
+        let mut fft = Spectrum::new(512).unwrap();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX] {
+            fft.input.fill(bad);
+            assert_eq!(fft.transform(), Err(SpectrumError::TransformFailed));
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_vorbis_identification_and_invalid_rates() {
+        let mut page = vec![0; 58];
+        page[..4].copy_from_slice(b"OggS");
+        page[26..28].copy_from_slice(&[1, 30]);
+        page[28..35].copy_from_slice(b"\x01vorbis");
+        page[39] = 2;
+        page[40..44].copy_from_slice(&44100u32.to_le_bytes());
+        page[56..58].copy_from_slice(&[0xb8, 1]);
+        assert_eq!(audit_audio_bytes(&page).unwrap().codec, "Vorbis");
+        for len in 16..30 {
+            page[27] = len as u8;
+            assert!(matches!(
+                audit_audio_bytes(&page[..28 + len]),
+                Err(AuditError::Decode(_))
+            ));
+        }
+        page[27] = 30;
+        for rate in [0, u32::MAX] {
+            page[40..44].copy_from_slice(&rate.to_le_bytes());
+            assert!(matches!(
+                audit_audio_bytes(&page),
+                Err(AuditError::Decode(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn truncated_lossless_headers_never_produce_a_verdict() {
+        let flac = build_native_flac_from_i16(&[1000; 64], 44100, 64);
+        let dash =
+            crate::flac_remux::test_helpers::build_synthetic_fmp4_flac(&[1000; 64], 44100, 64);
+        for bytes in [flac, dash] {
+            for end in 0..bytes.len() {
+                assert!(
+                    audit_audio_bytes(&bytes[..end]).is_err(),
+                    "Accepted prefix of length {end}"
+                );
+            }
+        }
+    }
 
     fn synth_sine_mix(sample_rate: u32, seconds: f32, freqs_amps: &[(f32, f32)]) -> Vec<f32> {
         let len = (sample_rate as f32 * seconds) as usize;
@@ -934,5 +1315,194 @@ mod audit_and_spectrogram_tests {
             best_row.abs_diff(expected_row) <= 4,
             "peak row {best_row} far from expected {expected_row}"
         );
+    }
+
+    fn make_test_report(verdict: &str, cutoff_hz: f32) -> AcousticAuditReport {
+        AcousticAuditReport {
+            verdict: verdict.to_string(),
+            cutoff_hz,
+            roll_off_hz: cutoff_hz,
+            nyquist_hz: 22_050.0,
+            high_band_energy_ratio: 0.1,
+            sample_rate: 44_100,
+            bit_depth: 16,
+            bitrate_kbps: 900,
+            codec: "flac".to_string(),
+            container: "flac".to_string(),
+            is_true_lossless: verdict == VERDICT_TRUE_LOSSLESS,
+            confidence: 0.9,
+            reason: format!("detail:{verdict}"),
+            summary: format!("{verdict} summary"),
+        }
+    }
+
+    #[test]
+    fn summarize_audit_results_handles_empty_batch_safely() {
+        let summary = summarize_audit_results(&[]);
+        assert_eq!(summary.total_tracks, 0);
+        assert_eq!(summary.authentic_lossless, 0);
+        assert_eq!(summary.upsampled_or_transcoded, 0);
+        assert_eq!(summary.lossy_or_downgraded, 0);
+        assert_eq!(summary.inconclusive, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.genuine_lossless_ratio, 0.0);
+        assert_eq!(summary.min_cutoff_hz, None);
+        assert_eq!(summary.max_cutoff_hz, None);
+        assert_eq!(summary.median_cutoff_hz, None);
+
+        let empty_reports = summarize_audit_reports(&[]);
+        assert_eq!(empty_reports, summary);
+    }
+
+    #[test]
+    fn summarize_audit_results_counts_all_verdicts_and_failures() {
+        let items = vec![
+            Ok(make_test_report(VERDICT_TRUE_LOSSLESS, 21_500.0)),
+            Ok(make_test_report(VERDICT_TRUE_LOSSLESS, 20_500.0)),
+            Ok(make_test_report(VERDICT_UPSCALED_LOSSY, 16_000.0)),
+            Ok(make_test_report(VERDICT_SUSPECTED_TRANSCODE, 17_500.0)),
+            Ok(make_test_report(VERDICT_HIGH_QUALITY_LOSSY, 18_500.0)),
+            Ok(make_test_report("UNKNOWN_CUSTOM_VERDICT", 19_000.0)),
+            Err("decode failed".to_string()),
+            Err("missing file".to_string()),
+        ];
+
+        let summary = summarize_audit_results(&items);
+        assert_eq!(summary.total_tracks, 8);
+        assert_eq!(summary.authentic_lossless, 2);
+        assert_eq!(summary.upsampled_or_transcoded, 2);
+        assert_eq!(summary.lossy_or_downgraded, 1);
+        assert_eq!(summary.inconclusive, 1);
+        assert_eq!(summary.failed_count, 2);
+        assert!((summary.genuine_lossless_ratio - 0.25).abs() < 1e-12);
+        assert_eq!(summary.min_cutoff_hz, Some(16_000.0));
+        assert_eq!(summary.max_cutoff_hz, Some(21_500.0));
+        // Sorted finite cutoffs (6 items): [16000, 17500, 18500, 19000, 20500, 21500]
+        // Median = (18500 + 19000) / 2 = 18750.0
+        assert_eq!(summary.median_cutoff_hz, Some(18_750.0));
+    }
+
+    #[test]
+    fn summarize_audit_results_handles_odd_even_permutations_and_non_finite_cutoffs() {
+        let odd = vec![
+            make_test_report(VERDICT_TRUE_LOSSLESS, f32::NAN),
+            make_test_report(VERDICT_HIGH_QUALITY_LOSSY, 20_000.0),
+            make_test_report(VERDICT_UPSCALED_LOSSY, f32::INFINITY),
+            make_test_report(VERDICT_TRUE_LOSSLESS, -0.0),
+            make_test_report(VERDICT_SUSPECTED_TRANSCODE, f32::NEG_INFINITY),
+            make_test_report(VERDICT_TRUE_LOSSLESS, 16_000.0),
+        ];
+        let mut reversed = odd.clone();
+        reversed.reverse();
+
+        let s1 = summarize_audit_reports(&odd);
+        let s2 = summarize_audit_reports(&reversed);
+        assert_eq!(s1, s2);
+        assert_eq!(s1.min_cutoff_hz, Some(0.0));
+        assert!(s1.min_cutoff_hz.unwrap().is_sign_positive());
+        assert_eq!(s1.max_cutoff_hz, Some(20_000.0));
+        // Finite cutoffs sorted: [0.0, 16000.0, 20000.0] -> median 16000.0
+        assert_eq!(s1.median_cutoff_hz, Some(16_000.0));
+
+        // Only non-finite cutoffs yields None for cutoff aggregates while keeping counts intact
+        let non_finite_only = vec![
+            make_test_report(VERDICT_TRUE_LOSSLESS, f32::NAN),
+            make_test_report(VERDICT_HIGH_QUALITY_LOSSY, f32::INFINITY),
+        ];
+        let s3 = summarize_audit_reports(&non_finite_only);
+        assert_eq!(s3.total_tracks, 2);
+        assert_eq!(s3.authentic_lossless, 1);
+        assert_eq!(s3.lossy_or_downgraded, 1);
+        assert_eq!(s3.min_cutoff_hz, None);
+        assert_eq!(s3.max_cutoff_hz, None);
+        assert_eq!(s3.median_cutoff_hz, None);
+    }
+
+    #[test]
+    fn audit_files_batch_bounded_isolates_errors_and_enforces_caps() {
+        let dir = std::env::temp_dir().join("at_core_w16b_bounded_batch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lossless_path = dir.join("valid_lossless.flac");
+        let lowpass_path = dir.join("valid_lowpass.flac");
+        let corrupt_path = dir.join("corrupt.flac");
+        let missing_path = dir.join("missing.flac");
+
+        let full_band = synth_sine_mix(
+            44_100,
+            1.0,
+            &[(440.0, 0.25), (4_000.0, 0.25), (19_500.0, 0.25)],
+        );
+        let full_pcm: Vec<i16> = full_band.iter().map(|&s| (s * 32_767.0) as i16).collect();
+        std::fs::write(
+            &lossless_path,
+            build_native_flac_from_i16(&full_pcm, 44_100, 1024),
+        )
+        .unwrap();
+
+        let low_band = synth_sine_mix(
+            44_100,
+            1.0,
+            &[(440.0, 0.25), (1_500.0, 0.25), (4_000.0, 0.25)],
+        );
+        let low_pcm: Vec<i16> = low_band.iter().map(|&s| (s * 32_767.0) as i16).collect();
+        std::fs::write(
+            &lowpass_path,
+            build_native_flac_from_i16(&low_pcm, 44_100, 1024),
+        )
+        .unwrap();
+
+        std::fs::write(&corrupt_path, b"not-a-valid-flac-stream").unwrap();
+
+        let all_paths = vec![
+            lossless_path.clone(),
+            corrupt_path.clone(),
+            missing_path.clone(),
+            lowpass_path.clone(),
+        ];
+
+        // 1. max_files = 0 processes nothing cleanly without aborting
+        let zero = audit_files_batch_bounded(&all_paths, 0);
+        assert_eq!(zero.requested_files, 4);
+        assert_eq!(zero.processed_files, 0);
+        assert_eq!(zero.truncated_files, 4);
+        assert_eq!(zero.applied_max_files, 0);
+        assert!(zero.entries.is_empty());
+        assert_eq!(zero.summary.total_tracks, 0);
+
+        // 2. Partial cap truncates deterministically while isolating the corrupt file error
+        let capped = audit_files_batch_bounded(&all_paths, 2);
+        assert_eq!(capped.requested_files, 4);
+        assert_eq!(capped.processed_files, 2);
+        assert_eq!(capped.truncated_files, 2);
+        assert_eq!(capped.applied_max_files, 2);
+        assert_eq!(capped.entries.len(), 2);
+        assert!(capped.entries[0].report.is_some());
+        assert!(capped.entries[0].error.is_none());
+        assert!(capped.entries[1].report.is_none());
+        assert!(capped.entries[1].error.is_some());
+        assert_eq!(capped.summary.total_tracks, 2);
+        assert_eq!(capped.summary.failed_count, 1);
+
+        // 3. Large max_files clamps to MAX_BATCH_AUDIT_FILES and preserves mixed order
+        let full = audit_files_batch_bounded(&all_paths, usize::MAX);
+        assert_eq!(full.requested_files, 4);
+        assert_eq!(full.processed_files, 4);
+        assert_eq!(full.truncated_files, 0);
+        assert_eq!(full.applied_max_files, MAX_BATCH_AUDIT_FILES);
+        assert_eq!(full.entries.len(), 4);
+        assert!(full.entries[0].report.is_some());
+        assert!(full.entries[1].error.is_some());
+        assert!(full.entries[2].error.is_some());
+        assert!(full.entries[3].report.is_some());
+        assert_eq!(full.summary.total_tracks, 4);
+        assert_eq!(full.summary.failed_count, 2);
+        assert_eq!(summarize_file_audit_entries(&full.entries), full.summary);
+        assert!(full.summary.min_cutoff_hz.is_some());
+        assert!(full.summary.max_cutoff_hz.is_some());
+        assert!(full.summary.median_cutoff_hz.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

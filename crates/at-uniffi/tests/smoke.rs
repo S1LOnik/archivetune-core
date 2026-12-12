@@ -223,6 +223,42 @@ fn uniffi_part1_remux_metadata_audit_and_spectrogram_roundtrip() {
     ));
     assert_eq!(std::fs::read(&flac_path).unwrap(), original);
 
+    let missing_path = tmp.join("does_not_exist.flac");
+    let bounded = archivetune_core::audit_files_batch_bounded(
+        vec![
+            flac_path.to_string_lossy().into_owned(),
+            dash_path.to_string_lossy().into_owned(),
+            missing_path.to_string_lossy().into_owned(),
+        ],
+        2,
+    );
+    assert_eq!(bounded.requested_files, 3);
+    assert_eq!(bounded.processed_files, 2);
+    assert_eq!(bounded.truncated_files, 1);
+    assert_eq!(bounded.applied_max_files, 2);
+    assert_eq!(bounded.summary.total_tracks, 2);
+    assert_eq!(bounded.summary.authentic_lossless, 1);
+    assert_eq!(bounded.summary.failed_count, 1);
+    assert!((bounded.summary.genuine_lossless_ratio - 0.5).abs() < 1e-12);
+    assert!(bounded.summary.median_cutoff_hz.is_some());
+
+    let re_summarized = archivetune_core::summarize_audit_results(bounded.entries.clone());
+    assert_eq!(re_summarized.total_tracks, bounded.summary.total_tracks);
+    assert_eq!(
+        re_summarized.median_cutoff_hz,
+        bounded.summary.median_cutoff_hz
+    );
+
+    let reports: Vec<_> = bounded
+        .entries
+        .into_iter()
+        .filter_map(|entry| entry.report)
+        .collect();
+    let report_summary = archivetune_core::summarize_audit_reports(reports);
+    assert_eq!(report_summary.total_tracks, 1);
+    assert_eq!(report_summary.authentic_lossless, 1);
+    assert_eq!(report_summary.failed_count, 0);
+
     let _ = std::fs::remove_file(&dash_path);
     let _ = std::fs::remove_file(&flac_path);
 }
