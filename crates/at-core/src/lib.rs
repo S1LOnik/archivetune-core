@@ -49,11 +49,14 @@ pub use planner::{
     plan_automix_with_style,
 };
 pub use spectrum::{
-    AcousticAuditReport, AuditError, BatchAuditReport, SpectrogramData, SpectrogramRange, Spectrum,
-    SpectrumError, VERDICT_HIGH_QUALITY_LOSSY, VERDICT_SUSPECTED_TRANSCODE, VERDICT_TRUE_LOSSLESS,
-    VERDICT_UPSCALED_LOSSY, analyze_acoustic_samples, audit_audio_bytes, audit_audio_file,
-    audit_files_batch, build_spectrogram_from_bytes, build_spectrogram_from_file,
-    build_spectrogram_from_samples,
+    AcousticAuditReport, AuditError, BatchAuditReport, BatchAuditSummary, BoundedBatchAuditReport,
+    DEFAULT_MAX_BATCH_AUDIT_FILES, FileAuditEntry, MAX_BATCH_AUDIT_FILES, SpectrogramData,
+    SpectrogramRange, Spectrum, SpectrumError, VERDICT_HIGH_QUALITY_LOSSY,
+    VERDICT_SUSPECTED_TRANSCODE, VERDICT_TRUE_LOSSLESS, VERDICT_UPSCALED_LOSSY,
+    analyze_acoustic_samples, audit_audio_bytes, audit_audio_file, audit_files_batch,
+    audit_files_batch_bounded, build_spectrogram_from_bytes, build_spectrogram_from_file,
+    build_spectrogram_from_samples, summarize_audit_reports, summarize_audit_results,
+    summarize_file_audit_entries,
 };
 pub use tempo::{TempoEstimate, estimate_tempo};
 pub use track_matching::{
