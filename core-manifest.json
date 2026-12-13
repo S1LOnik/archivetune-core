@@ -1,8 +1,8 @@
 {
   "contractVersion": 1,
-  "revision": "ddb7b86e3548b22be677c7803edf2d5f2714f63c",
+  "revision": "9e530481524b315269f99ec7b26b0ba0ad16b017",
   "crateVersion": "0.1.0",
-  "protocolTree": "2fe0ced94c5dfd5b2b0e447d3a05c3460797236b",
+  "protocolTree": "a9ee3a8addb9585957cfe805e4eafa43caf6fcdd",
   "connect": {
     "version": 1,
     "extensionVersion": 2,
