@@ -10,9 +10,9 @@ fn assert_audit_parity(path: &str, verdict: &str) {
     let ffi = ffi::audit_audio_file(path.into()).unwrap();
     assert_eq!(node.verdict, verdict);
     assert_eq!(node.verdict, ffi.verdict);
-    assert_eq!(node.cutoff_hz, ffi.cutoff_hz);
-    assert_eq!(node.roll_off_hz, ffi.roll_off_hz);
-    assert_eq!(node.nyquist_hz, ffi.nyquist_hz);
+    assert_eq!(node.cutoff_hz, f64::from(ffi.cutoff_hz));
+    assert_eq!(node.roll_off_hz, f64::from(ffi.roll_off_hz));
+    assert_eq!(node.nyquist_hz, f64::from(ffi.nyquist_hz));
     assert_eq!(node.high_band_energy_ratio, ffi.high_band_energy_ratio);
     assert_eq!(node.sample_rate, ffi.sample_rate);
     assert_eq!(node.bit_depth, ffi.bit_depth);
@@ -20,7 +20,7 @@ fn assert_audit_parity(path: &str, verdict: &str) {
     assert_eq!(node.codec, ffi.codec);
     assert_eq!(node.container, ffi.container);
     assert_eq!(node.is_true_lossless, ffi.is_true_lossless);
-    assert_eq!(node.confidence, ffi.confidence);
+    assert_eq!(node.confidence, f64::from(ffi.confidence));
     assert_eq!(node.reason, ffi.reason);
     assert_eq!(node.summary, ffi.summary);
 }
