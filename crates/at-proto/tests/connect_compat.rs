@@ -23,6 +23,7 @@ fn sample_track() -> ConnectTrack {
 
 fn sample_state(is_playing: bool, position_ms: u64, updated_at_ms: u64) -> PlaybackState {
     PlaybackState {
+        offline_ready_minutes: Some(45),
         device_id: "desktop-1".to_string(),
         device_name: "ArchiveTune Linux".to_string(),
         platform: DevicePlatform::Desktop,
@@ -79,6 +80,7 @@ fn deserializes_v1_hello_without_state_matching_connect_protocol_test_mjs() {
 fn wire_messages_roundtrip_with_expected_camel_and_snake_case_tags() {
     let state = sample_state(true, 12_345, 1_700_000_000_000);
     let transfer = WsTransferPayload {
+        content_hash: None,
         transfer_id: "tx-42".to_string(),
         from_device_id: "desktop-1".to_string(),
         target_device_id: "android-1".to_string(),

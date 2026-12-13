@@ -19,6 +19,8 @@ pub struct Capabilities {
     pub spake2_pairing: bool,
     #[serde(default)]
     pub scheduled_handoff: bool,
+    #[serde(default)]
+    pub transactional_handoff: bool,
 }
 
 impl Capabilities {
@@ -31,6 +33,7 @@ impl Capabilities {
             noise_transport: true,
             spake2_pairing: true,
             scheduled_handoff: true,
+            transactional_handoff: true,
         }
     }
 }
@@ -191,4 +194,46 @@ fn is_cgnat_str(host: &str) -> bool {
     };
     let octets = ip.octets();
     octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffPhase {
+    Prepare,
+    Ready,
+    Commit,
+    Started,
+    Rollback,
+}
+
+/// Server echoes Started to the target to release its provisional lease.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffMessage {
+    pub transfer_id: String,
+    pub from_device_id: String,
+    pub target_device_id: String,
+    pub phase: HandoffPhase,
+    pub start_at_ms: u64,
+    pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<PlaybackState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+}
+
+#[test]
+fn transaction_wire() {
+    use crate::WsWireMessage;
+    let json = r#"{"type":"handoff","phase":"started","transferId":"abc","fromDeviceId":"a","targetDeviceId":"b","startAtMs":123,"expiresAtMs":456}"#;
+    let msg: WsWireMessage = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        serde_json::to_value(msg).unwrap(),
+        serde_json::from_str::<serde_json::Value>(json).unwrap()
+    );
+    assert!(
+        !serde_json::from_str::<Capabilities>("{}")
+            .unwrap()
+            .transactional_handoff
+    );
 }

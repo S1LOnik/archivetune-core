@@ -38,3 +38,160 @@ pub fn schedule_handoff(
         tolerance_ms: DEFAULT_HANDOFF_TOLERANCE_MS,
     }
 }
+
+use at_proto::HandoffPhase as Phase;
+pub const MAX_LEASE_MS: u64 = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Ready,
+    ScheduleSwitch(u64),
+    ConfirmStarted,
+    /// Revoke the target before restoring the source at the saved position.
+    Revoke {
+        restore_ms: Option<u64>,
+    },
+}
+
+/// One instance per unique transfer ID. All times use the server clock.
+pub struct Transaction {
+    id: String,
+    phase: Phase,
+    start: u64,
+    expiry: u64,
+    resume: Option<u64>,
+}
+
+impl Transaction {
+    pub fn prepare(
+        id: String,
+        now: u64,
+        start: u64,
+        expiry: u64,
+        source_position_at_switch: Option<u64>,
+    ) -> Option<Self> {
+        if id.trim().is_empty() || now >= start || start >= expiry || expiry - now > MAX_LEASE_MS {
+            return None;
+        }
+        Some(Self {
+            id,
+            phase: Phase::Prepare,
+            start,
+            expiry,
+            resume: source_position_at_switch,
+        })
+    }
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+    pub fn user_paused(&mut self) {
+        self.resume = None;
+    }
+    pub fn disconnect(&mut self, now: u64) -> Effect {
+        match self.phase {
+            Phase::Started | Phase::Rollback => Effect::None,
+            phase => {
+                self.phase = Phase::Rollback;
+                Effect::Revoke {
+                    restore_ms: if phase == Phase::Commit && now >= self.start {
+                        self.resume
+                    } else {
+                        None
+                    },
+                }
+            }
+        }
+    }
+    pub fn tick(&mut self, now: u64) -> Effect {
+        if now >= self.expiry
+            || (now >= self.start && matches!(self.phase, Phase::Prepare | Phase::Ready))
+        {
+            self.disconnect(now)
+        } else {
+            Effect::None
+        }
+    }
+    pub fn receive(&mut self, id: &str, event: Phase, now: u64) -> Effect {
+        let expiry = self.tick(now);
+        if expiry != Effect::None || self.id != id {
+            return expiry;
+        }
+        let effect = match (self.phase, event) {
+            (_, Phase::Rollback) => return self.disconnect(now),
+            (Phase::Prepare, Phase::Ready) => Effect::Ready,
+            (Phase::Ready, Phase::Commit) => Effect::ScheduleSwitch(self.start),
+            (Phase::Commit, Phase::Started) if now >= self.start => Effect::ConfirmStarted,
+            _ => return Effect::None,
+        };
+        self.phase = event;
+        effect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn prepared() -> Transaction {
+        Transaction::prepare("x".into(), 0, 100, 500, Some(123)).unwrap()
+    }
+    fn committed() -> Transaction {
+        let mut t = prepared();
+        assert_eq!(t.receive("x", Phase::Commit, 1), Effect::None);
+        assert_eq!(t.receive("x", Phase::Ready, 2), Effect::Ready);
+        assert_eq!(
+            t.receive("x", Phase::Commit, 3),
+            Effect::ScheduleSwitch(100)
+        );
+        t
+    }
+    #[test]
+    fn bounds_and_duplicate_messages() {
+        assert!(Transaction::prepare("".into(), 0, 100, 500, None).is_none());
+        assert!(Transaction::prepare("x".into(), 0, 100, MAX_LEASE_MS + 1, None).is_none());
+        assert_eq!(prepared().tick(100), Effect::Revoke { restore_ms: None });
+        let mut t = committed();
+        assert_eq!(t.receive("x", Phase::Commit, 5), Effect::None);
+        assert_eq!(
+            t.receive("x", Phase::Rollback, 50),
+            Effect::Revoke { restore_ms: None }
+        );
+        assert_eq!(t.disconnect(200), Effect::None);
+    }
+    #[test]
+    fn dropped_started_and_late_retry() {
+        let mut t = committed();
+        assert_eq!(
+            t.tick(500),
+            Effect::Revoke {
+                restore_ms: Some(123)
+            }
+        );
+        assert_eq!(t.receive("x", Phase::Started, 501), Effect::None);
+        assert_eq!(t.phase(), Phase::Rollback);
+    }
+    #[test]
+    fn disconnect_and_pause() {
+        assert_eq!(
+            prepared().disconnect(1),
+            Effect::Revoke { restore_ms: None }
+        );
+        assert_eq!(
+            committed().disconnect(200),
+            Effect::Revoke {
+                restore_ms: Some(123)
+            }
+        );
+        let mut t = committed();
+        t.user_paused();
+        assert_eq!(t.disconnect(200), Effect::Revoke { restore_ms: None });
+    }
+    #[test]
+    fn matching_confirmation_only() {
+        let mut t = committed();
+        assert_eq!(t.receive("x", Phase::Started, 99), Effect::None);
+        assert_eq!(t.receive("y", Phase::Started, 100), Effect::None);
+        assert_eq!(t.receive("x", Phase::Started, 101), Effect::ConfirmStarted);
+        assert_eq!(t.tick(600), Effect::None);
+    }
+}

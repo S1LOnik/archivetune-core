@@ -95,6 +95,8 @@ pub struct ConnectTrack {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_ready_minutes: Option<u32>,
     pub device_id: String,
     pub device_name: String,
     pub platform: DevicePlatform,
@@ -171,6 +173,8 @@ pub enum WsErrorCode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WsTransferPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
     pub transfer_id: String,
     pub from_device_id: String,
     pub target_device_id: String,
@@ -266,6 +270,7 @@ pub enum WsWireMessage {
     // Connect v2 WS message extensions
     ClipSync(crate::v2::ClipSyncMessage),
     ScheduledHandoff(crate::v2::ScheduledHandoffMessage),
+    Handoff(crate::v2::HandoffMessage),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

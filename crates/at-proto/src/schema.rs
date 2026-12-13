@@ -26,6 +26,19 @@ export interface Capabilities {
   noiseTransport: boolean;
   spake2Pairing: boolean;
   scheduledHandoff: boolean;
+  transactionalHandoff?: boolean;
+}
+
+export interface HandoffMessage<TPlaybackState = unknown> {
+  type: "handoff";
+  phase: "prepare" | "ready" | "commit" | "started" | "rollback";
+  transferId: string;
+  fromDeviceId: string;
+  targetDeviceId: string;
+  startAtMs: number;
+  expiresAtMs: number;
+  snapshot?: TPlaybackState;
+  contentHash?: string;
 }
 
 export interface Endpoint {

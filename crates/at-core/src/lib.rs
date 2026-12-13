@@ -18,6 +18,7 @@ pub mod http_range_sync;
 pub mod lyrics_align;
 pub mod lyrics_export_lrc;
 pub mod lyrics_parser;
+pub mod offline_plan;
 pub mod planner;
 pub mod playback_dynamics;
 pub mod playlist_dedup;
