@@ -20,7 +20,7 @@ pub fn compute_effective_position_ms(
     if !state.is_playing {
         return state.position_ms;
     }
-    let now_in_sender_clock = (now_local_ms as i128 + clock_offset_ms as i128).max(0) as u64;
+    let now_in_sender_clock = now_local_ms.saturating_add_signed(clock_offset_ms);
     let elapsed = now_in_sender_clock.saturating_sub(state.updated_at_ms);
     let max_dur = state
         .current_track

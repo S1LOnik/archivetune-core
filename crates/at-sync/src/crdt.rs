@@ -163,10 +163,15 @@ impl QueueCrdt {
         op
     }
 
-    /// Idempotently applies an operation. Returns `true` if the operation was new.
+    /// Idempotently applies an operation. Returns `true` if the operation was accepted and new.
     pub fn apply(&mut self, op: QueueOp) -> bool {
         let op_id = op.op_id().clone();
         if op_id.lamport > self.lamport {
+            // Reserve the upper half of the counter for local ticks so a peer
+            // cannot exhaust the clock by sending a value at or near u64::MAX.
+            if op_id.lamport > u64::MAX / 2 {
+                return false;
+            }
             self.lamport = op_id.lamport;
         }
         if self.ops.contains_key(&op_id) {

@@ -42,3 +42,12 @@ fn pause_before_expiry_prevents_late_resume() {
     );
     assert_eq!(t.disconnect(21), Effect::None);
 }
+
+#[test]
+fn near_maximum_remote_clock_cannot_exhaust_later_edits() {
+    let mut q = QueueCrdt::new("local");
+    assert_eq!(q.merge(&[remote(u64::MAX - 1), remote(9)]), 1);
+    assert_eq!(q.all_ops(), vec![remote(9)]);
+    assert_eq!(q.local_remove("b").op_id().lamport, 10);
+    assert_eq!(q.local_remove("c").op_id().lamport, 11);
+}

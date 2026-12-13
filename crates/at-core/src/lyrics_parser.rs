@@ -800,20 +800,20 @@ pub fn find_current_line_index(
     let next_time = line_times[next_idx];
 
     if current_duration > 0 {
-        let current_line_end_ms = current_time + current_duration;
-        if position < current_line_end_ms {
+        let current_line_end_ms = i128::from(current_time) + i128::from(current_duration);
+        if i128::from(position) < current_line_end_ms {
             return current_idx as i32;
         }
     }
 
-    let gap_between_line_starts_ms = next_time - current_time;
+    let gap_between_line_starts_ms = next_time.saturating_sub(current_time);
     let effective_lead_ms = if gap_between_line_starts_ms > 2_000 {
         0
     } else {
         lead_ms
     };
 
-    if position + effective_lead_ms >= next_time {
+    if position.saturating_add(effective_lead_ms) >= next_time {
         next_idx as i32
     } else {
         current_idx as i32
