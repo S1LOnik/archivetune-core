@@ -45,6 +45,7 @@ pub struct Decision {
 }
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(tag = "type", rename = "offline_plan")]
 pub struct Plan {
     pub version: u32,
     pub target_minutes: u32,
@@ -199,4 +200,15 @@ mod tests {
         r.version = 2;
         assert!(plan(&r, vec![], &e, &e).is_err());
     }
+}
+
+#[test]
+fn plan_serializes_as_a_connect_frame() {
+    let frame = serde_json::to_value(Plan::default()).unwrap();
+    assert_eq!(frame["type"], "offline_plan");
+    assert_eq!(frame["readyMs"], 0);
+    assert_eq!(
+        serde_json::from_value::<Plan>(frame).unwrap(),
+        Plan::default()
+    );
 }
