@@ -225,31 +225,27 @@ pub fn is_line_synced_lrc(lyrics: &str) -> bool {
 
 pub fn parse_enhanced_lrc_stamp_ms(stamp: &str) -> Option<i64> {
     let body = stamp.strip_prefix('<')?.strip_suffix('>')?;
-    let parts: Vec<&str> = body.split([':', '.']).collect();
-    if parts.len() < 2 {
+    parse_lrc_tag_ms(body)
+}
+
+pub(crate) fn parse_lrc_tag_ms(tag: &str) -> Option<i64> {
+    let (minutes, rest) = tag.split_once(':')?;
+    let (seconds, fraction) = rest.split_once(['.', ':']).unwrap_or((rest, "0"));
+    let minutes = minutes.parse::<i64>().ok()?;
+    let seconds = seconds.parse::<i64>().ok()?;
+    minutes
+        .checked_mul(MINUTE_IN_MILLIS)?
+        .checked_add(seconds.checked_mul(SECOND_IN_MILLIS)?)?
+        .checked_add(parse_fraction_ms(fraction)?)
+}
+
+pub(crate) fn parse_fraction_ms(fraction: &str) -> Option<i64> {
+    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let min: i64 = parts[0].parse().ok()?;
-    let sec: i64 = parts[1].parse().ok()?;
-    let mil: i64 = if parts.len() >= 3 {
-        let fraction = parts[2];
-        match fraction.len() {
-            1 => fraction.parse::<i64>().ok()? * 100,
-            2 => fraction.parse::<i64>().ok()? * 10,
-            _ => {
-                let digits = if fraction.len() > 3 {
-                    &fraction[..3]
-                } else {
-                    fraction
-                };
-                let padded = format!("{:0<3}", digits);
-                padded.parse().ok()?
-            }
-        }
-    } else {
-        0
-    };
-    Some(min * MINUTE_IN_MILLIS + sec * SECOND_IN_MILLIS + mil)
+    // Validate the entire fraction before truncating to millisecond precision.
+    let mut digits = fraction.bytes().map(|b| i64::from(b - b'0'));
+    Some((0..3).fold(0, |ms, _| ms * 10 + digits.next().unwrap_or(0)))
 }
 
 pub fn extract_enhanced_lrc_word_timestamps(raw_text: &str) -> Option<Vec<ParsedWordTimestamp>> {
@@ -829,8 +825,20 @@ pub fn has_true_word_sync(start_times: &[f64], end_times: &[f64]) -> bool {
         return false;
     }
     let n = start_times.len();
+
+    let mut has_duration = false;
+    for (&start, &end) in start_times.iter().zip(end_times) {
+        if !start.is_finite() || !end.is_finite() || end < start {
+            return false;
+        }
+        has_duration |= end > start;
+    }
+    if !has_duration {
+        return false;
+    }
+
     if n == 1 {
-        return (end_times[0] - start_times[0]) > 0.0;
+        return true;
     }
 
     let mut distinct_starts = HashSet::new();
@@ -846,17 +854,6 @@ pub fn has_true_word_sync(start_times: &[f64], end_times: &[f64]) -> bool {
         distinct_ends.insert((et * 1000.0).round() as i64);
     }
     if distinct_ends.len() <= 1 {
-        return false;
-    }
-
-    let mut all_non_positive = true;
-    for i in 0..n {
-        if end_times[i] - start_times[i] > 0.0 {
-            all_non_positive = false;
-            break;
-        }
-    }
-    if all_non_positive {
         return false;
     }
 

@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use crate::lyrics_parser::{parse_fraction_ms, parse_lrc_tag_ms};
 use crate::ttml_parser::{push_json_str, unescape_xml};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,12 +86,12 @@ pub fn parse_srt_timestamp_ms(raw: &str) -> Option<i64> {
         [m, s] => (0, m.parse().ok()?, s.parse().ok()?),
         _ => return None,
     };
-    let mut frac_digits: String = frac.chars().take(3).collect();
-    while frac_digits.len() < 3 {
-        frac_digits.push('0');
-    }
-    let ms: i64 = frac_digits.parse().ok()?;
-    Some(((hours * 3600 + mins * 60 + secs) * 1000) + ms)
+    hours
+        .checked_mul(3600)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)?
+        .checked_mul(1000)?
+        .checked_add(parse_fraction_ms(frac)?)
 }
 
 fn strip_inline_markup(line: &str) -> String {
@@ -131,14 +132,20 @@ pub fn srt_or_vtt_to_lrc(content: &str) -> String {
 pub fn lrc_to_srt(lrc: &str, default_tail_ms: i64) -> String {
     let mut timed: Vec<(i64, String)> = Vec::new();
     for raw in lrc.lines() {
-        let trimmed = raw.trim();
-        if let Some(after_open) = trimmed.strip_prefix('[')
-            && let Some((tag, body)) = after_open.split_once(']')
+        let mut body = raw.trim();
+        let mut starts = Vec::new();
+        while let Some(after_open) = body.strip_prefix('[')
+            && let Some((tag, rest)) = after_open.split_once(']')
             && let Some(ms) = parse_lrc_tag_ms(tag)
         {
-            let clean = strip_angle_word_timings(body).trim().to_string();
-            if !clean.is_empty() {
-                timed.push((ms, clean));
+            starts.push(ms);
+            body = rest.trim_start();
+        }
+        if !starts.is_empty() {
+            let clean = strip_angle_word_timings(body);
+            let text = clean.trim();
+            if !text.is_empty() {
+                timed.extend(starts.into_iter().map(|ms| (ms, text.to_owned())));
             }
         }
     }
@@ -149,8 +156,8 @@ pub fn lrc_to_srt(lrc: &str, default_tail_ms: i64) -> String {
     for (idx, (start_ms, text)) in timed.iter().enumerate() {
         let end_ms = timed
             .get(idx + 1)
-            .map(|(next_ms, _)| (*next_ms).max(*start_ms + 250))
-            .unwrap_or(*start_ms + tail);
+            .map(|(next_ms, _)| (*next_ms).max(start_ms.saturating_add(250)))
+            .unwrap_or(start_ms.saturating_add(tail));
         let _ = writeln!(
             out,
             "{}\n{} --> {}\n{}\n",
@@ -161,23 +168,6 @@ pub fn lrc_to_srt(lrc: &str, default_tail_ms: i64) -> String {
         );
     }
     out
-}
-
-fn parse_lrc_tag_ms(tag: &str) -> Option<i64> {
-    let (mins_s, rest) = tag.split_once(':')?;
-    let mins: i64 = mins_s.parse().ok()?;
-    let (secs_s, frac_s) = rest
-        .split_once('.')
-        .or_else(|| rest.split_once(':'))
-        .unwrap_or((rest, "0"));
-    let secs: i64 = secs_s.parse().ok()?;
-    let ms = match frac_s.len() {
-        0 => 0,
-        1 => frac_s.parse::<i64>().ok()? * 100,
-        2 => frac_s.parse::<i64>().ok()? * 10,
-        _ => frac_s[..3].parse::<i64>().ok()?,
-    };
-    Some((mins * 60 + secs) * 1000 + ms)
 }
 
 fn strip_angle_word_timings(body: &str) -> String {

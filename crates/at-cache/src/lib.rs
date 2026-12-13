@@ -279,7 +279,7 @@ impl CacheStore {
             VALUES (?1, ?2)
             ON CONFLICT(peer_device_id) DO UPDATE SET cursor_ms = excluded.cursor_ms
             "#,
-            params![peer_device_id, cursor_ms as i64],
+            params![peer_device_id, cursor_ms],
         )?;
         Ok(())
     }

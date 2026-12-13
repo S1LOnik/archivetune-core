@@ -72,7 +72,7 @@ pub fn parse_connect_pairing_input(raw_input: &str) -> Option<ConnectPairingUriD
 
     let (authority_raw, query) = rest.split_once('?')?;
     let authority_path = authority_raw.trim_matches('/');
-    if !authority_path.is_empty() && !authority_path.to_ascii_lowercase().starts_with("pair") {
+    if !authority_path.is_empty() && !authority_path.eq_ignore_ascii_case("pair") {
         return None;
     }
 

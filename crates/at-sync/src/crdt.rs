@@ -59,7 +59,36 @@ pub struct QueueItem {
 pub struct QueueCrdt {
     peer_id: String,
     lamport: u64,
+    #[serde(with = "snapshot_ops")]
     ops: BTreeMap<OpId, QueueOp>,
+}
+
+// JSON object keys cannot represent OpId. Each operation already carries its ID.
+mod snapshot_ops {
+    use super::{BTreeMap, OpId, QueueOp};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        ops: &BTreeMap<OpId, QueueOp>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(ops.values())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<OpId, QueueOp>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Snapshot {
+            List(Vec<QueueOp>),
+            Legacy(BTreeMap<OpId, QueueOp>),
+        }
+        match Snapshot::deserialize(deserializer)? {
+            Snapshot::List(ops) => Ok(ops.into_iter().map(|op| (op.op_id().clone(), op)).collect()),
+            Snapshot::Legacy(map) => Ok(map),
+        }
+    }
 }
 
 impl QueueCrdt {
@@ -181,6 +210,9 @@ impl QueueCrdt {
                     after_item_id,
                     ..
                 } => {
+                    if after_item_id.as_ref() == Some(item_id) {
+                        continue;
+                    }
                     if tracks.contains_key(item_id) && !removed.contains(item_id) {
                         order.retain(|id| id != item_id);
                         insert_after(&mut order, item_id.clone(), after_item_id.as_deref());
