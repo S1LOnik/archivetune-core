@@ -1,0 +1,31 @@
+{
+  "contractVersion": 1,
+  "revision": "ddb7b86e3548b22be677c7803edf2d5f2714f63c",
+  "crateVersion": "0.1.0",
+  "protocolTree": "2fe0ced94c5dfd5b2b0e447d3a05c3460797236b",
+  "connect": {
+    "version": 1,
+    "extensionVersion": 2,
+    "defaultPort": 27481,
+    "beaconPort": 27482,
+    "maxLeaseMs": 10000,
+    "handoffToleranceMs": 20,
+    "remoteDedupMs": 120000,
+    "localRemoteDedupMs": 180000
+  },
+  "lyrics": {
+    "lastWordMs": 600,
+    "minWordMs": 40,
+    "singleWordSweepMs": 3000,
+    "trailingLineMs": 4000,
+    "input": "\uFEFF[00:10.50]Caf\u200Bé",
+    "text": "Café",
+    "timeMs": 10500
+  },
+  "matching": {
+    "minScore": 60,
+    "durationToleranceMs": 45000,
+    "title": "Café (Remastered) feat. Alice",
+    "normalized": "cafe"
+  }
+}

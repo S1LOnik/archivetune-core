@@ -20,6 +20,11 @@ mod audio;
 pub use audio::*;
 
 #[napi]
+pub fn core_contract_version() -> u32 {
+    at_proto::CORE_CONTRACT_VERSION
+}
+
+#[napi]
 pub fn core_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
