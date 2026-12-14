@@ -61,6 +61,7 @@ pub struct Transaction {
     start: u64,
     expiry: u64,
     resume: Option<u64>,
+    switch_due: bool,
 }
 
 impl Transaction {
@@ -80,6 +81,7 @@ impl Transaction {
             start,
             expiry,
             resume: source_position_at_switch,
+            switch_due: false,
         })
     }
     pub fn phase(&self) -> Phase {
@@ -94,7 +96,8 @@ impl Transaction {
             phase => {
                 self.phase = Phase::Rollback;
                 Effect::Revoke {
-                    restore_ms: if phase == Phase::Commit && now >= self.start {
+                    restore_ms: if phase == Phase::Commit && (self.switch_due || now >= self.start)
+                    {
                         self.resume
                     } else {
                         None
@@ -104,6 +107,8 @@ impl Transaction {
         }
     }
     pub fn tick(&mut self, now: u64) -> Effect {
+        // A backwards clock adjustment cannot undo a scheduled switch.
+        self.switch_due |= now >= self.start;
         if now >= self.expiry
             || (now >= self.start && matches!(self.phase, Phase::Prepare | Phase::Ready))
         {
@@ -121,7 +126,7 @@ impl Transaction {
             (_, Phase::Rollback) => return self.disconnect(now),
             (Phase::Prepare, Phase::Ready) => Effect::Ready,
             (Phase::Ready, Phase::Commit) => Effect::ScheduleSwitch(self.start),
-            (Phase::Commit, Phase::Started) if now >= self.start => Effect::ConfirmStarted,
+            (Phase::Commit, Phase::Started) if self.switch_due => Effect::ConfirmStarted,
             _ => return Effect::None,
         };
         self.phase = event;
@@ -193,5 +198,28 @@ mod tests {
         assert_eq!(t.receive("y", Phase::Started, 100), Effect::None);
         assert_eq!(t.receive("x", Phase::Started, 101), Effect::ConfirmStarted);
         assert_eq!(t.tick(600), Effect::None);
+    }
+
+    #[test]
+    fn rollback_after_clock_correction_is_once_only() {
+        let mut t = committed();
+        assert_eq!(t.tick(100), Effect::None);
+        assert_eq!(
+            t.disconnect(99),
+            Effect::Revoke {
+                restore_ms: Some(123)
+            }
+        );
+        assert_eq!(t.receive("x", Phase::Started, 101), Effect::None);
+        assert_eq!(t.tick(500), Effect::None);
+    }
+    #[test]
+    fn confirmation_at_expiry_is_too_late() {
+        assert_eq!(
+            committed().receive("x", Phase::Started, 500),
+            Effect::Revoke {
+                restore_ms: Some(123)
+            }
+        );
     }
 }

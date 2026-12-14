@@ -20,16 +20,19 @@ pub struct ByteRangeChunk {
 
 impl ByteRangeChunk {
     pub fn len_bytes(&self) -> u64 {
-        self.end.saturating_sub(self.start).saturating_add(1)
+        self.end
+            .checked_sub(self.start)
+            .map_or(0, |n| n.saturating_add(1))
     }
 }
 
 /// Parses an HTTP `Content-Range` header (e.g. `"bytes 0-524287/4194304"` or `"bytes 0-99/*"`).
 pub fn parse_content_range(header: &str) -> Option<ContentRangeMeta> {
     let trimmed = header.trim();
-    let rest = trimmed
-        .strip_prefix("bytes ")
-        .or_else(|| trimmed.strip_prefix("BYTES "))?;
+    let (unit, rest) = trimmed.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
     let (range_part, total_part) = rest.split_once('/')?;
     let (start_str, end_str) = range_part.split_once('-')?;
     let start: u64 = start_str.trim().parse().ok()?;
@@ -54,6 +57,7 @@ pub fn parse_content_range(header: &str) -> Option<ContentRangeMeta> {
 }
 
 /// Partitions `[start_offset, total_len)` into fixed-size HTTP byte ranges for buffered prefetch.
+/// Returns an empty plan if more than 2^20 chunks would be required.
 pub fn plan_byte_range_chunks(
     start_offset: u64,
     total_len: u64,
@@ -64,7 +68,12 @@ pub fn plan_byte_range_chunks(
     }
     let safe_chunk = chunk_size.max(4_096);
     let remaining = total_len - start_offset;
-    let estimated = (remaining.div_ceil(safe_chunk)).min(8_192) as usize;
+    // Bound allocation even if a remote Content-Range claims an enormous file.
+    let estimated = remaining.div_ceil(safe_chunk);
+    if estimated > 1_048_576 {
+        return Vec::new();
+    }
+    let estimated = estimated as usize;
     let mut chunks = Vec::with_capacity(estimated);
     let mut cursor = start_offset;
     while cursor < total_len {
@@ -77,9 +86,6 @@ pub fn plan_byte_range_chunks(
 
 /// Coalesces overlapping or contiguous downloaded byte spans so range-cache lookups avoid gaps.
 pub fn merge_byte_ranges(mut spans: Vec<ByteRangeChunk>) -> Vec<ByteRangeChunk> {
-    if spans.len() <= 1 {
-        return spans;
-    }
     spans.sort_by_key(|s| (s.start, s.end));
     let mut merged: Vec<ByteRangeChunk> = Vec::with_capacity(spans.len());
     for span in spans {
@@ -100,9 +106,7 @@ pub fn merge_byte_ranges(mut spans: Vec<ByteRangeChunk>) -> Vec<ByteRangeChunk> 
 /// Computes bounded retry backoff delay in milliseconds using deterministic full-jitter SplitMix64.
 pub fn retry_backoff_ms(attempt: u32, base_ms: u64, max_ms: u64, seed: u64) -> u64 {
     let clamped_exp = attempt.min(16);
-    let raw = base_ms
-        .saturating_mul(1u64 << clamped_exp)
-        .min(max_ms.max(base_ms));
+    let raw = base_ms.saturating_mul(1u64 << clamped_exp).min(max_ms);
     let half = raw / 2;
     let mix = seed
         .wrapping_add((attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
@@ -119,7 +123,8 @@ pub fn select_cache_evictions(
     max_bytes: u64,
 ) -> Vec<usize> {
     let n = sizes.len().min(last_access_ms.len()).min(pin_flags.len());
-    let mut total: u64 = sizes.iter().take(n).sum();
+    let mut total: u128 = sizes.iter().take(n).map(|&s| u128::from(s)).sum();
+    let max_bytes = u128::from(max_bytes);
     if total <= max_bytes {
         return Vec::new();
     }
@@ -134,7 +139,7 @@ pub fn select_cache_evictions(
         if total <= max_bytes {
             break;
         }
-        total = total.saturating_sub(sizes[idx]);
+        total -= u128::from(sizes[idx]);
         evicted.push(idx);
     }
     evicted

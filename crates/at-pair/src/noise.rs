@@ -2,12 +2,22 @@ use crate::PairError;
 use sha2::{Digest, Sha256};
 use snow::{Builder, HandshakeState, TransportState};
 
+const MAX_MESSAGE: usize = u16::MAX as usize;
+const TAG_LEN: usize = 16;
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NoiseKeypair {
     pub private_key: [u8; 32],
     pub public_key: [u8; 32],
+}
+
+impl std::fmt::Debug for NoiseKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoiseKeypair")
+            .field("public_key", &self.public_key)
+            .finish_non_exhaustive()
+    }
 }
 
 impl NoiseKeypair {
@@ -59,6 +69,9 @@ impl NoiseSession {
     }
 
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>, PairError> {
+        if payload.len() > MAX_MESSAGE {
+            return Err(PairError::InvalidLength);
+        }
         let mut buf = vec![0u8; payload.len() + 256];
         let len = self.state.write_message(payload, &mut buf)?;
         buf.truncate(len);
@@ -66,6 +79,9 @@ impl NoiseSession {
     }
 
     pub fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>, PairError> {
+        if message.len() > MAX_MESSAGE {
+            return Err(PairError::InvalidLength);
+        }
         let mut buf = vec![0u8; message.len() + 256];
         let len = self.state.read_message(message, &mut buf)?;
         buf.truncate(len);
@@ -99,6 +115,9 @@ impl NoiseTransport {
     }
 
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PairError> {
+        if plaintext.len() > MAX_MESSAGE - TAG_LEN {
+            return Err(PairError::InvalidLength);
+        }
         let mut buf = vec![0u8; plaintext.len() + 64];
         let len = self.state.write_message(plaintext, &mut buf)?;
         buf.truncate(len);
@@ -106,6 +125,9 @@ impl NoiseTransport {
     }
 
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, PairError> {
+        if ciphertext.len() > MAX_MESSAGE || ciphertext.len() < TAG_LEN {
+            return Err(PairError::InvalidLength);
+        }
         let mut buf = vec![0u8; ciphertext.len() + 64];
         let len = self.state.read_message(ciphertext, &mut buf)?;
         buf.truncate(len);

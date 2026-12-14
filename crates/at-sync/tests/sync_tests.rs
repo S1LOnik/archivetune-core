@@ -104,3 +104,76 @@ fn scheduled_handoff_computes_target_timestamps_within_tolerance() {
     assert!(plan.within_tolerance(10_465));
     assert!(!plan.within_tolerance(10_490));
 }
+
+#[test]
+fn invalid_clock_samples_never_displace_good_measurements() {
+    let mut c = ClockSync::new(1);
+    c.record_ws_pong(0, 15, 10);
+    for times in [(10, 100, 100, 9), (0, 100, 99, 10), (0, 10, 21, 10)] {
+        assert_eq!(
+            c.record_ping_pong(times.0, times.1, times.2, times.3)
+                .rtt_ms,
+            u64::MAX
+        );
+        assert_eq!(c.estimated_offset_ms(), 10);
+    }
+    let mut snapshot = serde_json::to_value(&c).unwrap();
+    snapshot["maxSamples"] = 0.into();
+    let mut restored: ClockSync = serde_json::from_value(snapshot).unwrap();
+    restored.record_ws_pong(10, 30, 20);
+    assert_eq!(restored.sample_count(), 1);
+    assert_eq!(restored.estimated_offset_ms(), 15);
+}
+
+#[test]
+fn queue_snapshot_rebuilds_history_and_reads_empty_legacy_map() {
+    let mut q: QueueCrdt = serde_json::from_str(r#"{"peerId":"a","lamport":0,"ops":{}}"#).unwrap();
+    q.local_insert("a", None, make_track("a"));
+    q.local_insert("b", Some("a".into()), make_track("b"));
+    let before = q.materialize();
+    q.local_move("b", Some("b".into()));
+    assert_eq!(q.materialize(), before);
+    let mut restored: QueueCrdt =
+        serde_json::from_str(&serde_json::to_string(&q).unwrap()).unwrap();
+    assert_eq!(restored.all_ops(), q.all_ops());
+    assert_eq!(restored.local_remove("a").op_id().lamport, 4);
+}
+
+#[test]
+fn remote_clock_cannot_exhaust_local_counter() {
+    let mut q = QueueCrdt::new("a");
+    for lamport in [u64::MAX, u64::MAX - 1] {
+        assert!(q.apply(QueueOp::Remove {
+            op_id: at_sync::OpId {
+                peer_id: "b".into(),
+                lamport
+            },
+            item_id: "x".into()
+        }));
+    }
+    assert_eq!(q.local_remove("x").op_id().lamport, 1);
+}
+
+#[test]
+fn out_of_order_clock_jumps_converge() {
+    let mut a = QueueCrdt::new("a");
+    let mut b = QueueCrdt::new("b");
+    let mut ops = vec![a.local_insert("x", None, make_track("x"))];
+    for lamport in [i64::MAX as u64, i64::MAX as u64 + 1] {
+        ops.push(QueueOp::Remove {
+            op_id: at_sync::OpId {
+                lamport,
+                peer_id: "c".into(),
+            },
+            item_id: if lamport == i64::MAX as u64 { "y" } else { "x" }.into(),
+        });
+    }
+    a.merge(&ops);
+    b.apply(ops[0].clone());
+    b.apply(ops[2].clone());
+    assert_eq!(b.materialize().len(), 1);
+    b.apply(ops[1].clone());
+    assert_eq!(a.lamport(), b.lamport());
+    assert_eq!(a.materialize(), b.materialize());
+    assert!(a.materialize().is_empty());
+}

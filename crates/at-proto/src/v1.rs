@@ -6,7 +6,7 @@ pub const CONNECT_BEACON_PORT: u16 = 27482;
 pub const CONNECT_PROTOCOL_VERSION: u32 = 1;
 pub const CONNECT_PROTOCOL_V2_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrackSource {
     Youtube,
@@ -273,7 +273,7 @@ pub enum WsWireMessage {
     Handoff(crate::v2::HandoffMessage),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectStatsSongMeta {
     pub title: String,
@@ -287,7 +287,7 @@ pub struct ConnectStatsSongMeta {
     pub source: TrackSource,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialOrd, Ord, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectStatsEvent {
     pub event_uuid: String,
@@ -305,6 +305,7 @@ pub struct DesktopStatsFile {
     pub schema_version: u32,
     pub device_id: String,
     pub events: Vec<ConnectStatsEvent>,
+    #[serde(default)]
     pub peer_cursors: HashMap<String, u64>,
 }
 

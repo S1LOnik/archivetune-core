@@ -72,6 +72,7 @@ pub struct ConnectInfoV2Response {
     pub port: u16,
     pub auto_trust_local_network: bool,
     pub requires_pin: bool,
+    #[serde(default)]
     pub capabilities: Capabilities,
     #[serde(default)]
     pub endpoints: Vec<Endpoint>,

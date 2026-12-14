@@ -127,23 +127,18 @@ fn strip_code_fence(lyrics: &str) -> &str {
     if !lyrics.starts_with("```") {
         return lyrics;
     }
-    let lines: Vec<&str> = lyrics.lines().collect();
-    if lines.len() <= 1 {
+    let Some((_, body)) = lyrics.split_once('\n') else {
         return lyrics;
-    }
-    let body = if lines.last().map(|l| l.trim()) == Some("```") {
-        &lines[1..lines.len() - 1]
-    } else {
-        &lines[1..]
     };
-    let joined = body.join("\n");
-    let trimmed = trim_whitespace_and_nbsp(&joined);
-    if trimmed.is_empty() {
+    let body = body.trim_end();
+    if body == "```" {
         return "";
     }
-    let start_offset = lyrics.find(trimmed).unwrap_or(0);
-    let end_offset = start_offset + trimmed.len();
-    &lyrics[start_offset..end_offset]
+    let content = body
+        .rsplit_once('\n')
+        .filter(|(_, last)| last.trim() == "```")
+        .map_or(body, |(text, _)| text);
+    trim_whitespace_and_nbsp(content)
 }
 
 fn unwrap_json_envelope(value: &str) -> &str {
@@ -233,23 +228,20 @@ pub fn parse_enhanced_lrc_stamp_ms(stamp: &str) -> Option<i64> {
     let sec: i64 = parts[1].parse().ok()?;
     let mil: i64 = if parts.len() >= 3 {
         let fraction = parts[2];
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         match fraction.len() {
             1 => fraction.parse::<i64>().ok()? * 100,
             2 => fraction.parse::<i64>().ok()? * 10,
-            _ => {
-                let digits = if fraction.len() > 3 {
-                    &fraction[..3]
-                } else {
-                    fraction
-                };
-                let padded = format!("{:0<3}", digits);
-                padded.parse().ok()?
-            }
+            _ => fraction[..3].parse().ok()?,
         }
     } else {
         0
     };
-    Some(min * MINUTE_IN_MILLIS + sec * SECOND_IN_MILLIS + mil)
+    min.checked_mul(MINUTE_IN_MILLIS)?
+        .checked_add(sec.checked_mul(SECOND_IN_MILLIS)?)?
+        .checked_add(mil)
 }
 
 pub fn extract_enhanced_lrc_word_timestamps(raw_text: &str) -> Option<Vec<ParsedWordTimestamp>> {
@@ -464,7 +456,7 @@ pub fn clamp_enhanced_lrc_last_word_ends(entries: &mut [ParsedLyricsEntry]) {
         let next_start_ms = if i + 1 < n && entries[i + 1].time > entry_time {
             entries[i + 1].time
         } else {
-            entry_time + ENHANCED_LRC_TRAILING_LINE_DURATION_MS
+            entry_time.saturating_add(ENHANCED_LRC_TRAILING_LINE_DURATION_MS)
         };
 
         if let Some(words) = &mut entries[i].words {
@@ -478,7 +470,8 @@ pub fn clamp_enhanced_lrc_last_word_ends(entries: &mut [ParsedLyricsEntry]) {
 
             if word_count == 1 && last_end_ms < next_start_ms {
                 let start_ms = (last_word.start_time * 1000.0).round() as i64;
-                last_end_ms = next_start_ms.min(start_ms + SINGLE_WORD_LINE_MAX_SWEEP_MS);
+                last_end_ms =
+                    next_start_ms.min(start_ms.saturating_add(SINGLE_WORD_LINE_MAX_SWEEP_MS));
             }
 
             if last_end_ms > next_start_ms {
@@ -593,11 +586,11 @@ pub fn parse_qrc(content: &str) -> Vec<ParsedLyricsEntry> {
 
         let line_text: String = timed_words.iter().map(|(t, _, _)| t.as_str()).collect();
 
-        let colon_idx = line_text.find([':', '：']);
+        let colon_idx = line_text.match_indices([':', '：']).next();
         let mut final_agent = context.current_singer.clone();
         let mut final_timed_words = timed_words;
 
-        if let Some(idx) = colon_idx {
+        if let Some((idx, separator)) = colon_idx {
             let singer_name = line_text[..idx].trim();
             let is_meta_prefix = METADATA_PREFIXES
                 .contains(singer_name.to_ascii_lowercase().as_str())
@@ -628,8 +621,7 @@ pub fn parse_qrc(content: &str) -> Vec<ParsedLyricsEntry> {
                 context.current_singer = Some(agent.clone());
                 final_agent = Some(agent);
 
-                let char_count = idx + 1;
-                let mut remaining = char_count;
+                let mut remaining = idx + separator.len();
                 let mut retained = Vec::new();
 
                 for (w_text, w_start, w_dur) in &final_timed_words {
@@ -804,20 +796,20 @@ pub fn find_current_line_index(
     let next_time = line_times[next_idx];
 
     if current_duration > 0 {
-        let current_line_end_ms = current_time + current_duration;
+        let current_line_end_ms = current_time.saturating_add(current_duration);
         if position < current_line_end_ms {
             return current_idx as i32;
         }
     }
 
-    let gap_between_line_starts_ms = next_time - current_time;
+    let gap_between_line_starts_ms = next_time.saturating_sub(current_time);
     let effective_lead_ms = if gap_between_line_starts_ms > 2_000 {
         0
     } else {
         lead_ms
     };
 
-    if position + effective_lead_ms >= next_time {
+    if position.saturating_add(effective_lead_ms) >= next_time {
         next_idx as i32
     } else {
         current_idx as i32

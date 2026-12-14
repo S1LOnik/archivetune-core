@@ -18,7 +18,24 @@ pub struct TrustedDevice {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceRegistry {
+    #[serde(deserialize_with = "deserialize_devices")]
     devices: HashMap<String, TrustedDevice>,
+}
+
+fn deserialize_devices<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<String, TrustedDevice>, D::Error> {
+    let devices = HashMap::<String, TrustedDevice>::deserialize(deserializer)?;
+    for (id, device) in &devices {
+        if *id != device.device_id
+            || hex::decode_to_slice(&device.public_key_hex, &mut [0; 32]).is_err()
+        {
+            return Err(serde::de::Error::custom(
+                "invalid trusted device identity or key",
+            ));
+        }
+    }
+    Ok(devices)
 }
 
 impl DeviceRegistry {
@@ -60,7 +77,7 @@ impl DeviceRegistry {
         if rec.revoked || rec.public_key_hex != hex::encode(public_key) {
             return Err(PairError::UntrustedDevice(device_id.to_string()));
         }
-        rec.last_seen_at_ms = now_ms;
+        rec.last_seen_at_ms = rec.last_seen_at_ms.max(now_ms);
         Ok(())
     }
 

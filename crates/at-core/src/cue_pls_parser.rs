@@ -118,7 +118,8 @@ pub fn parse_cue_timestamp_ms(ts: &str) -> Option<i64> {
     if mins < 0 || !(0..60).contains(&secs) || !(0..75).contains(&frames) {
         return None;
     }
-    Some((mins * 60 + secs) * 1000 + (frames * 1000) / 75)
+    mins.checked_mul(60_000)?
+        .checked_add(secs * 1000 + (frames * 1000) / 75)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
