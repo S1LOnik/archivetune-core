@@ -20,7 +20,7 @@ pub fn compute_effective_position_ms(
     if !state.is_playing {
         return state.position_ms;
     }
-    let now_in_sender_clock = (now_local_ms as i128 + clock_offset_ms as i128).max(0) as u64;
+    let now_in_sender_clock = now_local_ms.saturating_add_signed(clock_offset_ms);
     let elapsed = now_in_sender_clock.saturating_sub(state.updated_at_ms);
     let max_dur = state
         .current_track
@@ -48,7 +48,7 @@ pub fn parse_connect_pairing_input(raw_input: &str) -> Option<ConnectPairingUriD
         let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
         let obj = v.as_object()?;
         let host = obj.get("host")?.as_str()?.trim().to_string();
-        if host.is_empty() {
+        if host.is_empty() || host.chars().any(char::is_control) {
             return None;
         }
         let port = obj
@@ -62,7 +62,11 @@ pub fn parse_connect_pairing_input(raw_input: &str) -> Option<ConnectPairingUriD
             .and_then(|p| p.as_str())
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        return Some(ConnectPairingUriData { host, port, pin });
+        return (!pin.chars().any(char::is_control)).then_some(ConnectPairingUriData {
+            host,
+            port,
+            pin,
+        });
     }
 
     let (scheme, rest) = trimmed.split_once("://")?;
@@ -72,7 +76,7 @@ pub fn parse_connect_pairing_input(raw_input: &str) -> Option<ConnectPairingUriD
 
     let (authority_raw, query) = rest.split_once('?')?;
     let authority_path = authority_raw.trim_matches('/');
-    if !authority_path.is_empty() && !authority_path.to_ascii_lowercase().starts_with("pair") {
+    if !authority_path.is_empty() && !authority_path.eq_ignore_ascii_case("pair") {
         return None;
     }
 
@@ -82,13 +86,15 @@ pub fn parse_connect_pairing_input(raw_input: &str) -> Option<ConnectPairingUriD
         if k.is_empty() {
             return None;
         }
-        let key = percent_decode(k).to_ascii_lowercase();
-        let val = percent_decode(v).trim().to_string();
-        params.insert(key, val);
+        let key = percent_decode(k)?.to_ascii_lowercase();
+        let val = percent_decode(v)?.trim().to_string();
+        if params.insert(key, val).is_some() {
+            return None;
+        }
     }
 
     let host = params.get("host")?.trim().to_string();
-    if host.is_empty() {
+    if host.is_empty() || host.chars().any(char::is_control) {
         return None;
     }
     let port = params
@@ -98,10 +104,10 @@ pub fn parse_connect_pairing_input(raw_input: &str) -> Option<ConnectPairingUriD
         .unwrap_or(CONNECT_DEFAULT_PORT);
     let pin = params.get("pin").cloned().unwrap_or_default();
 
-    Some(ConnectPairingUriData { host, port, pin })
+    (!pin.chars().any(char::is_control)).then_some(ConnectPairingUriData { host, port, pin })
 }
 
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -111,15 +117,13 @@ fn percent_decode(input: &str) -> String {
                 out.push(b' ');
                 i += 1;
             }
-            b'%' if i + 2 < bytes.len() => {
-                let hex_str = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
-                    out.push(val);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
+            b'%' => {
+                let hex = input.get(i + 1..i + 3)?;
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
                 }
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
             }
             b => {
                 out.push(b);
@@ -127,7 +131,7 @@ fn percent_decode(input: &str) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
 /// Validates and clamps a volume value into `[0.0, 1.0]`.

@@ -47,17 +47,21 @@ impl Spake2Session {
     }
 }
 
-pub fn confirm_mac(shared_key: &[u8; 32], role_label: &str, context: &[u8]) -> [u8; 32] {
+fn confirmation_mac(shared_key: &[u8; 32], role_label: &str, context: &[u8]) -> HmacSha256 {
     let mut mac =
         <HmacSha256 as Mac>::new_from_slice(shared_key).expect("HMAC accepts 32-byte key");
     mac.update(b"at-pair-confirm-v1:");
     mac.update(role_label.as_bytes());
     mac.update(b":");
     mac.update(context);
-    let result = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result);
-    out
+    mac
+}
+
+pub fn confirm_mac(shared_key: &[u8; 32], role_label: &str, context: &[u8]) -> [u8; 32] {
+    confirmation_mac(shared_key, role_label, context)
+        .finalize()
+        .into_bytes()
+        .into()
 }
 
 pub fn verify_confirm_mac(
@@ -66,18 +70,7 @@ pub fn verify_confirm_mac(
     context: &[u8],
     candidate: &[u8],
 ) -> Result<(), PairError> {
-    if candidate.len() != 32 {
-        return Err(PairError::ConfirmationFailed);
-    }
-    let expected = confirm_mac(shared_key, role_label, context);
-    // Constant-time comparison
-    let mut diff = 0u8;
-    for (a, b) in expected.iter().zip(candidate.iter()) {
-        diff |= a ^ b;
-    }
-    if diff == 0 {
-        Ok(())
-    } else {
-        Err(PairError::ConfirmationFailed)
-    }
+    confirmation_mac(shared_key, role_label, context)
+        .verify_slice(candidate)
+        .map_err(|_| PairError::ConfirmationFailed)
 }

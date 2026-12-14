@@ -174,7 +174,7 @@ pub fn compute_effective_position(
         .map_err(|e| Error::from_reason(e.to_string()))?;
     Ok(
         at_proto::compute_effective_position_ms(&state, now_local_ms.max(0) as u64, clock_offset_ms)
-            as i64,
+            .min(i64::MAX as u64) as i64,
     )
 }
 

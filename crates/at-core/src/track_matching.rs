@@ -137,7 +137,7 @@ pub fn token_overlap(wanted: &HashSet<String>, candidate: &HashSet<String>) -> f
 
 pub fn duration_matches(wanted_ms: Option<i64>, candidate_ms: Option<i64>) -> bool {
     match (wanted_ms, candidate_ms) {
-        (Some(w), Some(c)) => (w - c).abs() <= DURATION_TOLERANCE_MS,
+        (Some(w), Some(c)) => w.abs_diff(c) <= DURATION_TOLERANCE_MS as u64,
         _ => true,
     }
 }

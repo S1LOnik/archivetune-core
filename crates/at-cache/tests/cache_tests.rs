@@ -125,3 +125,62 @@ fn peer_cursors_and_lru_eviction_respect_pinned_objects() {
     assert!(store.get_cache_object("yt:b").unwrap().is_some());
     assert!(store.get_cache_object("yt:c").unwrap().is_some());
 }
+
+#[test]
+fn unsigned_overflow_rolls_back_whole_batch() {
+    let mut db = CacheStore::open_in_memory().unwrap();
+    assert!(
+        db.merge_stats_events(&[
+            make_event("a", 1, 1, "p"),
+            make_event("b", u64::MAX, 2, "p")
+        ])
+        .is_err()
+    );
+    assert_eq!(db.stats_totals().unwrap().total_events, 0);
+    db.set_peer_cursor("p", 10).unwrap();
+    assert!(db.set_peer_cursor("p", u64::MAX).is_err());
+    assert_eq!(db.get_peer_cursor("p").unwrap(), 10);
+    let max = i64::MAX as u64;
+    db.merge_stats_events(&[make_event("a", max, 1, "p"), make_event("b", max, 2, "p")])
+        .unwrap();
+    assert_eq!(db.stats_totals().unwrap().total_play_time_ms, max * 2);
+}
+
+#[test]
+fn eviction_handles_large_pinned_totals_and_ties() {
+    let mut db = CacheStore::open_in_memory().unwrap();
+    let max = i64::MAX as u64;
+    for id in ["p", "b", "a", "c"] {
+        db.upsert_cache_object(&CacheObjectRecord {
+            atid: id.into(),
+            track_id: id.into(),
+            source: TrackSource::Youtube,
+            mime_type: String::new(),
+            size_bytes: max,
+            sha256: String::new(),
+            local_path: String::new(),
+            created_at_ms: 0,
+            last_accessed_at_ms: 10,
+            pinned: id == "p",
+        })
+        .unwrap();
+    }
+    db.touch_cache_object("c", 1).unwrap();
+    assert_eq!(db.total_cache_bytes().unwrap(), u64::MAX);
+    assert_eq!(db.evict_lru(u64::MAX).unwrap(), ["a", "b"]);
+    assert_eq!(db.total_cache_bytes().unwrap(), max * 2);
+    assert_eq!(db.evict_lru(0).unwrap(), ["c"]);
+    assert_eq!(db.total_cache_bytes().unwrap(), max);
+}
+
+#[test]
+fn conflicting_metadata_converges_in_either_order() {
+    let a = make_event("same", 123, 456, "device");
+    let mut b = a.clone();
+    b.song_meta.album = None;
+    for events in [[a.clone(), b.clone()], [b, a.clone()]] {
+        let mut store = CacheStore::open_in_memory().unwrap();
+        store.merge_stats_events(&events).unwrap();
+        assert_eq!(store.events_since(0, 10).unwrap(), std::slice::from_ref(&a));
+    }
+}

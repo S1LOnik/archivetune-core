@@ -380,3 +380,43 @@ fn exports_typescript_types_and_json_schema() {
     assert!(schema.is_object());
     assert!(schema.get("definitions").is_some() && schema.get("$schema").is_some());
 }
+
+#[test]
+fn pairing_rejects_ambiguous_or_corrupt_fields() {
+    for suffix in [
+        "pairing?host=ok",
+        "pair?host=ok&H%6fst=other",
+        "pair?host=%FF",
+        "pair?host=%",
+        "pair?host=%💙",
+        "pair?host=%00",
+        "pair?host=%+1",
+    ] {
+        assert!(
+            parse_connect_pairing_input(&format!("archivetune-connect://{suffix}")).is_none(),
+            "{suffix}"
+        );
+    }
+    assert_eq!(
+        parse_connect_pairing_input("archivetune-connect://pair?host=%E6%9D%B1")
+            .unwrap()
+            .host,
+        "東"
+    );
+}
+
+#[test]
+fn legacy_stats_and_info_default_missing_extensions() {
+    let stats: at_proto::DesktopStatsFile =
+        serde_json::from_value(json!({"schemaVersion":1,"deviceId":"p","events":[]})).unwrap();
+    assert!(stats.peer_cursors.is_empty());
+    let info:at_proto::ConnectInfoV2Response=serde_json::from_value(json!({"protocolVersion":1,"deviceId":"p","deviceName":"P","platform":"desktop","port":8765,"autoTrustLocalNetwork":false,"requiresPin":true})).unwrap();
+    assert_eq!(info.capabilities, Capabilities::default());
+}
+
+#[test]
+fn sender_clock_saturates_before_elapsed_time() {
+    let state = sample_state(true, 10, u64::MAX - 100);
+    assert_eq!(compute_effective_position_ms(&state, u64::MAX, 50), 110);
+    assert_eq!(compute_effective_position_ms(&state, 0, i64::MIN), 10);
+}
