@@ -63,9 +63,9 @@ impl From<at_core::SpectrogramData> for SpectrogramData {
 #[derive(Clone)]
 pub struct AcousticAuditResult {
     pub verdict: String,
-    pub cutoff_hz: f32,
-    pub roll_off_hz: f32,
-    pub nyquist_hz: f32,
+    pub cutoff_hz: f64,
+    pub roll_off_hz: f64,
+    pub nyquist_hz: f64,
     pub high_band_energy_ratio: f64,
     pub sample_rate: u32,
     pub bit_depth: u32,
@@ -73,7 +73,7 @@ pub struct AcousticAuditResult {
     pub codec: String,
     pub container: String,
     pub is_true_lossless: bool,
-    pub confidence: f32,
+    pub confidence: f64,
     pub reason: String,
     pub summary: String,
 }
@@ -82,9 +82,9 @@ impl From<at_core::AcousticAuditReport> for AcousticAuditResult {
     fn from(v: at_core::AcousticAuditReport) -> Self {
         Self {
             verdict: v.verdict,
-            cutoff_hz: v.cutoff_hz,
-            roll_off_hz: v.roll_off_hz,
-            nyquist_hz: v.nyquist_hz,
+            cutoff_hz: v.cutoff_hz as f64,
+            roll_off_hz: v.roll_off_hz as f64,
+            nyquist_hz: v.nyquist_hz as f64,
             high_band_energy_ratio: v.high_band_energy_ratio,
             sample_rate: v.sample_rate,
             bit_depth: v.bit_depth,
@@ -92,7 +92,7 @@ impl From<at_core::AcousticAuditReport> for AcousticAuditResult {
             codec: v.codec,
             container: v.container,
             is_true_lossless: v.is_true_lossless,
-            confidence: v.confidence,
+            confidence: v.confidence as f64,
             reason: v.reason,
             summary: v.summary,
         }
@@ -103,9 +103,9 @@ impl From<AcousticAuditResult> for at_core::AcousticAuditReport {
     fn from(v: AcousticAuditResult) -> Self {
         Self {
             verdict: v.verdict,
-            cutoff_hz: v.cutoff_hz,
-            roll_off_hz: v.roll_off_hz,
-            nyquist_hz: v.nyquist_hz,
+            cutoff_hz: v.cutoff_hz as f32,
+            roll_off_hz: v.roll_off_hz as f32,
+            nyquist_hz: v.nyquist_hz as f32,
             high_band_energy_ratio: v.high_band_energy_ratio,
             sample_rate: v.sample_rate,
             bit_depth: v.bit_depth,
@@ -113,7 +113,7 @@ impl From<AcousticAuditResult> for at_core::AcousticAuditReport {
             codec: v.codec,
             container: v.container,
             is_true_lossless: v.is_true_lossless,
-            confidence: v.confidence,
+            confidence: v.confidence as f32,
             reason: v.reason,
             summary: v.summary,
         }
