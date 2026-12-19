@@ -177,3 +177,18 @@ fn out_of_order_clock_jumps_converge() {
     assert_eq!(a.materialize(), b.materialize());
     assert!(a.materialize().is_empty());
 }
+
+#[test]
+fn restored_clock_discards_old_low_rtt_samples_outside_window() {
+    let mut clock = ClockSync::new(3);
+    clock.record_ws_pong(0, 1, 0);
+    clock.record_ws_pong(10, 22, 14);
+    clock.record_ws_pong(20, 43, 26);
+    let mut snapshot = serde_json::to_value(clock).unwrap();
+    snapshot["maxSamples"] = 2.into();
+    let mut restored: ClockSync = serde_json::from_value(snapshot).unwrap();
+    assert_eq!(restored.sample_count(), 2);
+    assert_eq!(restored.estimated_offset_ms(), 10);
+    restored.record_ws_pong(30, 64, 38);
+    assert_eq!(restored.estimated_offset_ms(), 20);
+}

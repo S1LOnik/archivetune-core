@@ -184,3 +184,24 @@ fn conflicting_metadata_converges_in_either_order() {
         assert_eq!(store.events_since(0, 10).unwrap(), std::slice::from_ref(&a));
     }
 }
+
+#[test]
+fn failed_batch_restores_existing_event_and_allows_retry() {
+    let mut store = CacheStore::open_in_memory().unwrap();
+    let original = make_event("existing", 10, 1, "p");
+    store
+        .merge_stats_events(std::slice::from_ref(&original))
+        .unwrap();
+    let update = make_event("existing", 20, 2, "p");
+    let invalid = make_event("new", 1, u64::MAX, "p");
+    assert!(
+        store
+            .merge_stats_events(&[update.clone(), invalid])
+            .is_err()
+    );
+    assert_eq!(store.events_since(0, 10).unwrap(), [original]);
+    store
+        .merge_stats_events(std::slice::from_ref(&update))
+        .unwrap();
+    assert_eq!(store.events_since(0, 10).unwrap(), [update]);
+}

@@ -144,3 +144,15 @@ fn truncated_pairing_data_and_private_key_debug() {
     let mac = confirm_mac(&[1; 32], "a", b"context");
     assert!(verify_confirm_mac(&[1; 32], "a", b"context", &mac[..31]).is_err());
 }
+
+#[test]
+fn registry_rejects_malformed_keys_even_for_revoked_devices() {
+    let mut registry = DeviceRegistry::new();
+    registry.register_device("a", "Phone", DevicePlatform::Android, &[1; 32], 1);
+    registry.revoke_device("a");
+    let mut snapshot = serde_json::to_value(registry).unwrap();
+    for key in ["ab".repeat(31), "ab".repeat(33), "zz".repeat(32)] {
+        snapshot["devices"]["a"]["publicKeyHex"] = key.into();
+        assert!(DeviceRegistry::from_json(&snapshot.to_string()).is_err());
+    }
+}

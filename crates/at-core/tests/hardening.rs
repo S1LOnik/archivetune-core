@@ -62,3 +62,14 @@ fn malformed_base64_is_not_silently_truncated() {
     assert_eq!(base64_decode("Zg==").unwrap(), b"f");
     assert_eq!(base64_decode("Zg").unwrap(), b"f");
 }
+
+#[test]
+fn cue_last_representable_frame_before_addition_overflows() {
+    let minutes = i64::MAX / 60_000;
+    // The final minute has room for 55,807 ms. Frames run at 75 Hz.
+    assert_eq!(
+        parse_cue_timestamp_ms(&format!("{minutes}:55:60")),
+        Some(i64::MAX - 7)
+    );
+    assert_eq!(parse_cue_timestamp_ms(&format!("{minutes}:55:61")), None);
+}
