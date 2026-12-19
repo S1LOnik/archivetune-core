@@ -68,12 +68,13 @@ pub fn plan(
     if r.version != 1 {
         return Err("Unsupported offline rule version");
     }
-    tracks.sort();
+    tracks.sort_unstable();
     let mut seen = BTreeSet::new();
     let mut p = Plan {
         version: r.version,
         target_minutes: r.target_minutes,
         byte_cap: r.byte_cap,
+        decisions: Vec::with_capacity(tracks.len()),
         ..Plan::default()
     };
     for track in tracks {
@@ -94,11 +95,10 @@ pub fn plan(
         } else if track.bytes > r.byte_cap - p.bytes {
             Reason::ByteCap
         } else {
-            seen.insert(track.id.clone());
             p.duration_ms = p.duration_ms.saturating_add(track.duration_ms);
             p.bytes += track.bytes;
             let key = (track.id.clone(), track.quality.clone(), track.bytes);
-            if verified.contains(&key) {
+            let reason = if verified.contains(&key) {
                 p.ready_ms = p.ready_ms.saturating_add(track.duration_ms);
                 Reason::Reuse
             } else if queued.contains(&key) {
@@ -106,7 +106,9 @@ pub fn plan(
             } else {
                 p.download_bytes += track.bytes;
                 Reason::Download
-            }
+            };
+            seen.insert(key.0);
+            reason
         };
         p.decisions.push(Decision { track, reason });
     }
@@ -136,6 +138,21 @@ mod tests {
             available: true,
         }
     }
+    #[test]
+    fn exact_cap_reuses_verified_track_before_queue() {
+        let t = song("Кино");
+        let inv = Inventory::from([(t.id.clone(), t.quality.clone(), t.bytes)]);
+        let r = Rules {
+            byte_cap: t.bytes,
+            ..rules()
+        };
+        let p = plan(&r, vec![t, song("Я")], &inv, &inv).unwrap();
+        assert_eq!(p.decisions[0].reason, Reason::Reuse);
+        assert_eq!(p.decisions[1].reason, Reason::ByteCap);
+        assert_eq!(p.bytes, r.byte_cap);
+        assert_eq!(p.download_bytes, 0);
+    }
+
     #[test]
     fn stable_and_bounded() {
         let mut tracks = vec![song("d"), song("b"), song("a"), song("c"), song("b")];

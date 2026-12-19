@@ -300,7 +300,7 @@ fn parse_mp3_with_id3(data: &[u8]) -> Option<AudioTagMetadata> {
             };
             let frame_flags = read_be_u16(&body[pos + 8..pos + 10]).unwrap_or(0);
             pos += 10;
-            if raw_len == 0 || pos + raw_len > body.len() {
+            if raw_len == 0 || raw_len > body.len() - pos {
                 break;
             }
             let frame_slice = &body[pos..pos + raw_len];
@@ -1100,11 +1100,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_oversized_id3_frames_are_ignored() {
+        assert!(parse_audio_tags(&[]).is_none());
+        let data = b"ID3\x03\0\0\0\0\0\x0aTIT2\xff\xff\xff\xff\0\0";
+        assert!(parse_audio_tags(data).unwrap().title.is_none());
+        scan_id3_extra(data, &mut ExtraTags::default());
+    }
+
+    #[test]
     fn parses_synthetic_id3v24_frames() {
         let mut frames = Vec::new();
         for (id, val) in [
-            (b"TIT2", "Echoes"),
-            (b"TPE1", "Rukamori"),
+            (b"TIT2", "Группа крови 🎶"),
+            (b"TPE1", "Кино"),
             (b"TRCK", "04/12"),
             (b"TDRC", "2026-05-01"),
         ] {
@@ -1122,8 +1130,8 @@ mod tests {
 
         let parsed = parse_audio_tags(&buf).unwrap();
         assert_eq!(parsed.container, "mp3");
-        assert_eq!(parsed.title.as_deref(), Some("Echoes"));
-        assert_eq!(parsed.artist.as_deref(), Some("Rukamori"));
+        assert_eq!(parsed.title.as_deref(), Some("Группа крови 🎶"));
+        assert_eq!(parsed.artist.as_deref(), Some("Кино"));
         assert_eq!(parsed.track_number, Some(4));
         assert_eq!(parsed.year, Some(2026));
     }
@@ -1591,7 +1599,7 @@ fn scan_id3_extra(data: &[u8], extra: &mut ExtraTags) {
         } else {
             read_be_u32(&data[pos + 4..pos + 8]).unwrap_or(0) as usize
         };
-        if frame_size == 0 || pos + 10 + frame_size > end {
+        if frame_size == 0 || frame_size > end - pos - 10 {
             break;
         }
         let payload = &data[pos + 10..pos + 10 + frame_size];

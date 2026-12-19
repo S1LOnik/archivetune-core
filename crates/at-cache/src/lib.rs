@@ -2,6 +2,8 @@
 // © Rukamori — github.com/rukamori
 // GPL-3.0 License | Contributors: see git history
 
+#![forbid(unsafe_code)]
+
 //! Unified SQLite store (`rusqlite`, bundled) for play history & stats CRDT/merge
 //! and LAN cache index metadata.
 

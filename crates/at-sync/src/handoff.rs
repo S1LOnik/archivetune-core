@@ -146,6 +146,19 @@ mod tests {
         t
     }
     #[test]
+    fn confirmation_at_expiry_rolls_back_once() {
+        let mut t = committed();
+        assert_eq!(
+            t.receive("x", Phase::Started, 500),
+            Effect::Revoke {
+                restore_ms: Some(123)
+            }
+        );
+        assert_eq!(t.phase(), Phase::Rollback);
+        assert_eq!(t.tick(500), Effect::None);
+    }
+
+    #[test]
     fn bounds_and_duplicate_messages() {
         assert!(Transaction::prepare("".into(), 0, 100, 500, None).is_none());
         assert!(Transaction::prepare("x".into(), 0, 100, MAX_LEASE_MS + 1, None).is_none());

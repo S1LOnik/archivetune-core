@@ -149,11 +149,16 @@ pub struct CacheRangeRequest {
 /// Within the same tier, lower measured `latency_ms` wins, then `priority`, then `host`.
 pub fn rank_endpoints(endpoints: &[Endpoint]) -> Vec<Endpoint> {
     let mut ranked = endpoints.to_vec();
-    ranked.sort_by_key(|ep| {
-        let tier = endpoint_tier(ep);
-        let latency = ep.latency_ms.unwrap_or(u32::MAX);
-        (tier, latency, ep.priority, ep.host.clone(), ep.port)
-    });
+    fn rank(ep: &Endpoint) -> (u8, u32, u16, &str, u16) {
+        (
+            endpoint_tier(ep),
+            ep.latency_ms.unwrap_or(u32::MAX),
+            ep.priority,
+            &ep.host,
+            ep.port,
+        )
+    }
+    ranked.sort_by(|a, b| rank(a).cmp(&rank(b)));
     ranked
 }
 

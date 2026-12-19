@@ -2,6 +2,8 @@
 // © Rukamori — github.com/rukamori
 // GPL-3.0 License | Contributors: see git history
 
+#![forbid(unsafe_code)]
+
 //! Single source of truth for ArchiveTune Connect v1 (100% wire-compatible with
 //! `connectProtocol.ts` and `ConnectProtocol.kt`) and Connect v2 extensions.
 

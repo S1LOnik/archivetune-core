@@ -20,7 +20,9 @@ pub struct ByteRangeChunk {
 
 impl ByteRangeChunk {
     pub fn len_bytes(&self) -> u64 {
-        self.end.saturating_sub(self.start).saturating_add(1)
+        self.end
+            .checked_sub(self.start)
+            .map_or(0, |n| n.saturating_add(1))
     }
 }
 
@@ -77,24 +79,20 @@ pub fn plan_byte_range_chunks(
 
 /// Coalesces overlapping or contiguous downloaded byte spans so range-cache lookups avoid gaps.
 pub fn merge_byte_ranges(mut spans: Vec<ByteRangeChunk>) -> Vec<ByteRangeChunk> {
+    spans.retain(|span| span.start <= span.end);
     if spans.len() <= 1 {
         return spans;
     }
-    spans.sort_by_key(|s| (s.start, s.end));
-    let mut merged: Vec<ByteRangeChunk> = Vec::with_capacity(spans.len());
-    for span in spans {
-        if span.end < span.start {
-            continue;
-        }
-        if let Some(last) = merged.last_mut()
-            && span.start <= last.end.saturating_add(1)
-        {
+    spans.sort_unstable_by_key(|s| (s.start, s.end));
+    spans.dedup_by(|span, last| {
+        if span.start <= last.end.saturating_add(1) {
             last.end = last.end.max(span.end);
-            continue;
+            true
+        } else {
+            false
         }
-        merged.push(span);
-    }
-    merged
+    });
+    spans
 }
 
 /// Computes bounded retry backoff delay in milliseconds using deterministic full-jitter SplitMix64.
@@ -119,7 +117,8 @@ pub fn select_cache_evictions(
     max_bytes: u64,
 ) -> Vec<usize> {
     let n = sizes.len().min(last_access_ms.len()).min(pin_flags.len());
-    let mut total: u64 = sizes.iter().take(n).sum();
+    let max_bytes = u128::from(max_bytes);
+    let mut total: u128 = sizes.iter().take(n).copied().map(u128::from).sum();
     if total <= max_bytes {
         return Vec::new();
     }
@@ -127,14 +126,14 @@ pub fn select_cache_evictions(
         .filter(|&i| !pin_flags[i])
         .map(|i| (last_access_ms[i], i))
         .collect();
-    candidates.sort_by_key(|&(ts, idx)| (ts, idx));
+    candidates.sort_unstable();
 
     let mut evicted = Vec::new();
     for (_, idx) in candidates {
         if total <= max_bytes {
             break;
         }
-        total = total.saturating_sub(sizes[idx]);
+        total -= u128::from(sizes[idx]);
         evicted.push(idx);
     }
     evicted
@@ -143,6 +142,21 @@ pub fn select_cache_evictions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reversed_range_is_empty_even_when_alone() {
+        let invalid = ByteRangeChunk { start: 2, end: 1 };
+        assert_eq!(invalid.len_bytes(), 0);
+        assert!(merge_byte_ranges(vec![invalid]).is_empty());
+    }
+
+    #[test]
+    fn eviction_total_can_exceed_u64() {
+        assert_eq!(
+            select_cache_evictions(&[u64::MAX, 1], &[0, 1], &[true, false], u64::MAX),
+            vec![1]
+        );
+    }
 
     #[test]
     fn parses_content_range_and_plans_chunks() {

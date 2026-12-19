@@ -31,3 +31,11 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 napi = { version = "2.16", default-features = false, features = ["napi8", "serde-json"] }
 napi-derive = "2.16"
 uniffi = "0.28"
+
+[profile.release]
+lto = true
+opt-level = 3
+codegen-units = 1
+strip = true
+# Batch audio audits and UniFFI catch panics to report errors to the host.
+panic = "unwind"

@@ -73,11 +73,9 @@ pub fn normalize(value: Option<&str>) -> String {
     };
 
     let lower = val.to_lowercase();
-    let nfd: String = lower.nfd().filter(|&c| !is_combining_mark(c)).collect();
-
-    let mut result = String::with_capacity(nfd.len());
+    let mut result = String::with_capacity(lower.len());
     let mut prev_space = true;
-    for c in nfd.chars() {
+    for c in lower.nfd().filter(|&c| !is_combining_mark(c)) {
         if c.is_ascii_alphanumeric() {
             result.push(c);
             prev_space = false;
@@ -137,17 +135,15 @@ pub fn token_overlap(wanted: &HashSet<String>, candidate: &HashSet<String>) -> f
 
 pub fn duration_matches(wanted_ms: Option<i64>, candidate_ms: Option<i64>) -> bool {
     match (wanted_ms, candidate_ms) {
-        (Some(w), Some(c)) => (w - c).abs() <= DURATION_TOLERANCE_MS,
+        (Some(w), Some(c)) => w.abs_diff(c) <= DURATION_TOLERANCE_MS as u64,
         _ => true,
     }
 }
 
 pub fn has_version_mismatch(wanted: &str, candidate: &str) -> bool {
-    let padded_wanted = format!(" {wanted} ");
-    let padded_cand = format!(" {candidate} ");
     VERSION_TOKENS.iter().any(|&token| {
-        let needle = format!(" {token} ");
-        padded_wanted.contains(&needle) != padded_cand.contains(&needle)
+        wanted.split(' ').any(|word| word == token)
+            != candidate.split(' ').any(|word| word == token)
     })
 }
 
@@ -280,6 +276,8 @@ mod tests {
 
     #[test]
     fn test_duration_matches() {
+        assert!(!duration_matches(Some(i64::MIN), Some(i64::MAX)));
+        assert!(!duration_matches(Some(i64::MIN), Some(0)));
         assert!(duration_matches(Some(180_000), Some(200_000)));
         assert!(duration_matches(Some(180_000), Some(225_000)));
         assert!(!duration_matches(Some(180_000), Some(226_000)));

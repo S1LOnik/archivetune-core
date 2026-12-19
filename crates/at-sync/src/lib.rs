@@ -2,6 +2,8 @@
 // © Rukamori — github.com/rukamori
 // GPL-3.0 License | Contributors: see git history
 
+#![forbid(unsafe_code)]
+
 //! Shared session queue CRDT, NTP-style clock offset estimator, and scheduled handoff planner.
 
 pub mod clock;

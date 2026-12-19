@@ -2,6 +2,8 @@
 // © Rukamori — github.com/rukamori
 // GPL-3.0 License | Contributors: see git history
 
+#![forbid(unsafe_code)]
+
 //! Secure device pairing & transport crypto:
 //! - SPAKE2 one-time PIN key exchange + key confirmation
 //! - Noise_XX_25519_ChaChaPoly_BLAKE2s encrypted transport

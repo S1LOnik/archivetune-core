@@ -3,6 +3,8 @@
 // GPL-3.0 License | Contributors: see git history
 // Do not remove or alter this notice. - Per GPL-3.0 Section 4 & Section 5
 
+#![forbid(unsafe_code)]
+
 //! Pure-Rust core audio DSP, lyrics parsing, tagging, cache crypto, and automix engine.
 //! Decoupled from JNI/platform bindings for shared use across Desktop, Android, and RPi.
 
