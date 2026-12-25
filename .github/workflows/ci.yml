@@ -7,6 +7,7 @@ permissions:
 
 env:
   CARGO_BUILD_JOBS: "2"
+  RUSTFLAGS: "-D warnings"
 
 jobs:
   workspace:
@@ -19,6 +20,8 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           rustup default stable
-      - run: cargo fmt --check
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --all-targets
+      - run: cargo build -p at-napi -p at-uniffi
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace

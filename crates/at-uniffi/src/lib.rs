@@ -24,11 +24,19 @@ pub enum FfiError {
     Internal { msg: String },
 }
 
-#[derive(Debug, Clone, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FfiNoiseKeypair {
     pub public_key_hex: String,
     pub private_key_hex: String,
     pub fingerprint: String,
+}
+
+impl std::fmt::Debug for FfiNoiseKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FfiNoiseKeypair")
+            .field("fingerprint", &self.fingerprint)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

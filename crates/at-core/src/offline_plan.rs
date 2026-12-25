@@ -217,6 +217,36 @@ mod tests {
         r.version = 2;
         assert!(plan(&r, vec![], &e, &e).is_err());
     }
+    #[test]
+    fn exact_cap_verified_beats_queued_and_zero_target_stops() {
+        let r = Rules {
+            byte_cap: u64::MAX,
+            ..rules()
+        };
+        let a = Track {
+            bytes: u64::MAX,
+            ..song("a")
+        };
+        let inv = Inventory::from([(a.id.clone(), a.quality.clone(), a.bytes)]);
+        let p = plan(&r, vec![a, song("b")], &inv, &inv).unwrap();
+        assert_eq!(p.bytes, u64::MAX);
+        assert_eq!(p.ready_ms, p.duration_ms);
+        assert_eq!(p.download_bytes, 0);
+        assert_eq!(p.decisions[0].reason, Reason::Reuse);
+        assert_eq!(p.decisions[1].reason, Reason::ByteCap);
+        let empty = plan(
+            &Rules {
+                target_minutes: 0,
+                ..r
+            },
+            vec![song("a")],
+            &inv,
+            &inv,
+        )
+        .unwrap();
+        assert_eq!(empty.decisions[0].reason, Reason::TargetReached);
+        assert_eq!(empty.bytes, 0);
+    }
 }
 
 #[test]

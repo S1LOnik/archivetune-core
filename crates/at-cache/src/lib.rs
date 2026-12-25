@@ -127,11 +127,14 @@ impl CacheStore {
         let mut report = MergeReport::default();
 
         for ev in events {
-            let existing: Option<(i64, i64)> = tx
+            let existing: Option<ConnectStatsEvent> = tx
                 .query_row(
-                    "SELECT updated_at_ms, play_time_ms FROM stats_events WHERE event_uuid = ?1",
+                    "SELECT event_uuid, source_device_id, song_id, timestamp_ms,
+                            play_time_ms, updated_at_ms, title, artist, album,
+                            thumbnail_url, duration_ms, source
+                     FROM stats_events WHERE event_uuid = ?1",
                     params![ev.event_uuid],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    row_to_event,
                 )
                 .optional()?;
 
@@ -154,24 +157,23 @@ impl CacheStore {
                             ev.event_uuid,
                             ev.source_device_id,
                             ev.song_id,
-                            ev.timestamp_ms as i64,
-                            ev.play_time_ms as i64,
-                            ev.updated_at_ms as i64,
+                            ev.timestamp_ms,
+                            ev.play_time_ms,
+                            ev.updated_at_ms,
                             ev.song_meta.title,
                             ev.song_meta.artist,
                             ev.song_meta.album,
                             ev.song_meta.thumbnail_url,
-                            ev.song_meta.duration_ms as i64,
+                            ev.song_meta.duration_ms,
                             source_str,
                         ],
                     )?;
                     report.accepted_count += 1;
                 }
-                Some((old_updated, old_play_time)) => {
-                    let new_updated = ev.updated_at_ms as i64;
-                    let new_play_time = ev.play_time_ms as i64;
-                    let should_update = new_updated > old_updated
-                        || (new_updated == old_updated && new_play_time > old_play_time);
+                Some(old) => {
+                    // Resolve equal time and playback counters identically on every replica.
+                    let should_update = (ev.updated_at_ms, ev.play_time_ms, ev)
+                        > (old.updated_at_ms, old.play_time_ms, &old);
                     if should_update {
                         tx.execute(
                             r#"
@@ -193,14 +195,14 @@ impl CacheStore {
                                 ev.event_uuid,
                                 ev.source_device_id,
                                 ev.song_id,
-                                ev.timestamp_ms as i64,
-                                new_play_time,
-                                new_updated,
+                                ev.timestamp_ms,
+                                ev.play_time_ms,
+                                ev.updated_at_ms,
                                 ev.song_meta.title,
                                 ev.song_meta.artist,
                                 ev.song_meta.album,
                                 ev.song_meta.thumbnail_url,
-                                ev.song_meta.duration_ms as i64,
+                                ev.song_meta.duration_ms,
                                 source_str,
                             ],
                         )?;
@@ -213,7 +215,7 @@ impl CacheStore {
         }
 
         let total: i64 = tx.query_row("SELECT COUNT(*) FROM stats_events", [], |r| r.get(0))?;
-        report.total_unified_events = total as u32;
+        report.total_unified_events = u32::try_from(total).unwrap_or(u32::MAX);
         tx.commit()?;
         Ok(report)
     }
@@ -234,27 +236,7 @@ impl CacheStore {
             LIMIT ?2
             "#,
         )?;
-        let rows = stmt.query_map(params![since_ms as i64, limit as i64], |row| {
-            let source_raw: String = row.get(11)?;
-            let source: TrackSource = serde_json::from_value(serde_json::Value::String(source_raw))
-                .unwrap_or(TrackSource::Youtube);
-            Ok(ConnectStatsEvent {
-                event_uuid: row.get(0)?,
-                source_device_id: row.get(1)?,
-                song_id: row.get(2)?,
-                timestamp_ms: row.get::<_, i64>(3)?.max(0) as u64,
-                play_time_ms: row.get::<_, i64>(4)?.max(0) as u64,
-                updated_at_ms: row.get::<_, i64>(5)?.max(0) as u64,
-                song_meta: ConnectStatsSongMeta {
-                    title: row.get(6)?,
-                    artist: row.get(7)?,
-                    album: row.get(8)?,
-                    thumbnail_url: row.get(9)?,
-                    duration_ms: row.get::<_, i64>(10)?.max(0) as u64,
-                    source,
-                },
-            })
-        })?;
+        let rows = stmt.query_map(params![since_ms, limit], row_to_event)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -263,15 +245,16 @@ impl CacheStore {
     }
 
     pub fn stats_totals(&self) -> Result<StatsSummaryTotals, CacheError> {
-        let (total_play, total_count): (Option<i64>, i64) = self.conn.query_row(
-            "SELECT SUM(play_time_ms), COUNT(*) FROM stats_events",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(StatsSummaryTotals {
-            total_play_time_ms: total_play.unwrap_or(0).max(0) as u64,
-            total_events: total_count.max(0) as u32,
-        })
+        let mut stmt = self.conn.prepare("SELECT play_time_ms FROM stats_events")?;
+        let mut totals = StatsSummaryTotals {
+            total_play_time_ms: 0,
+            total_events: 0,
+        };
+        for play in stmt.query_map([], |row| row.get::<_, u64>(0))? {
+            totals.total_play_time_ms = totals.total_play_time_ms.saturating_add(play?);
+            totals.total_events = totals.total_events.saturating_add(1);
+        }
+        Ok(totals)
     }
 
     pub fn set_peer_cursor(&self, peer_device_id: &str, cursor_ms: u64) -> Result<(), CacheError> {
@@ -281,13 +264,13 @@ impl CacheStore {
             VALUES (?1, ?2)
             ON CONFLICT(peer_device_id) DO UPDATE SET cursor_ms = excluded.cursor_ms
             "#,
-            params![peer_device_id, cursor_ms as i64],
+            params![peer_device_id, cursor_ms],
         )?;
         Ok(())
     }
 
     pub fn get_peer_cursor(&self, peer_device_id: &str) -> Result<u64, CacheError> {
-        let val: Option<i64> = self
+        let val: Option<u64> = self
             .conn
             .query_row(
                 "SELECT cursor_ms FROM peer_cursors WHERE peer_device_id = ?1",
@@ -295,7 +278,7 @@ impl CacheStore {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(val.unwrap_or(0).max(0) as u64)
+        Ok(val.unwrap_or(0))
     }
 
     pub fn upsert_cache_object(&self, obj: &CacheObjectRecord) -> Result<(), CacheError> {
@@ -316,7 +299,7 @@ impl CacheStore {
                 size_bytes = excluded.size_bytes,
                 sha256 = excluded.sha256,
                 local_path = excluded.local_path,
-                last_accessed_at_ms = excluded.last_accessed_at_ms,
+                last_accessed_at_ms = MAX(cache_objects.last_accessed_at_ms, excluded.last_accessed_at_ms),
                 pinned = excluded.pinned
             "#,
             params![
@@ -324,11 +307,11 @@ impl CacheStore {
                 obj.track_id,
                 source_str,
                 obj.mime_type,
-                obj.size_bytes as i64,
+                obj.size_bytes,
                 obj.sha256,
                 obj.local_path,
-                obj.created_at_ms as i64,
-                obj.last_accessed_at_ms as i64,
+                obj.created_at_ms,
+                obj.last_accessed_at_ms,
                 if obj.pinned { 1 } else { 0 },
             ],
         )?;
@@ -353,72 +336,112 @@ impl CacheStore {
 
     pub fn touch_cache_object(&self, atid: &str, accessed_at_ms: u64) -> Result<bool, CacheError> {
         let changed = self.conn.execute(
-            "UPDATE cache_objects SET last_accessed_at_ms = ?2 WHERE atid = ?1",
-            params![atid, accessed_at_ms as i64],
+            "UPDATE cache_objects SET last_accessed_at_ms = MAX(last_accessed_at_ms, ?2) WHERE atid = ?1",
+            params![atid, accessed_at_ms],
         )?;
         Ok(changed > 0)
     }
 
     pub fn total_cache_bytes(&self) -> Result<u64, CacheError> {
-        let total: Option<i64> =
-            self.conn
-                .query_row("SELECT SUM(size_bytes) FROM cache_objects", [], |r| {
-                    r.get(0)
-                })?;
-        Ok(total.unwrap_or(0).max(0) as u64)
+        Ok(cache_bytes(&self.conn)?.min(u64::MAX as u128) as u64)
     }
 
     /// Evicts unpinned objects in LRU order until total size <= `max_bytes`.
-    /// Returns the evicted `atid` list.
     pub fn evict_lru(&mut self, max_bytes: u64) -> Result<Vec<String>, CacheError> {
-        let mut total = self.total_cache_bytes()?;
-        if total <= max_bytes {
-            return Ok(Vec::new());
-        }
-
         let tx = self.conn.transaction()?;
-        let mut victims: Vec<(String, u64)> = Vec::new();
-        {
+        let mut total = cache_bytes(&tx)?;
+        let mut evicted = Vec::new();
+        if total > max_bytes as u128 {
             let mut stmt = tx.prepare(
-                "SELECT atid, size_bytes FROM cache_objects WHERE pinned = 0 ORDER BY last_accessed_at_ms ASC",
+                "SELECT atid, size_bytes FROM cache_objects WHERE pinned = 0 ORDER BY last_accessed_at_ms, atid",
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
-            })?;
-            for row in rows {
-                let (atid, size) = row?;
-                victims.push((atid, size));
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                evicted.push(row.get::<_, String>(0)?);
+                total -= row.get::<_, u64>(1)? as u128;
+                if total <= max_bytes as u128 {
+                    break;
+                }
             }
         }
-
-        let mut evicted = Vec::new();
-        for (atid, size) in victims {
-            if total <= max_bytes {
-                break;
-            }
+        for atid in &evicted {
             tx.execute("DELETE FROM cache_objects WHERE atid = ?1", params![atid])?;
-            total = total.saturating_sub(size);
-            evicted.push(atid);
         }
         tx.commit()?;
         Ok(evicted)
     }
 }
 
+// SQLite SUM overflows signed integers even for valid individual sizes.
+fn cache_bytes(conn: &Connection) -> rusqlite::Result<u128> {
+    let mut stmt = conn.prepare("SELECT size_bytes FROM cache_objects")?;
+    let mut total = 0u128;
+    for size in stmt.query_map([], |row| row.get::<_, u64>(0))? {
+        total += size? as u128;
+    }
+    Ok(total)
+}
+
+fn read_source(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<TrackSource> {
+    let raw: String = row.get(index)?;
+    serde_json::from_value(serde_json::Value::String(raw)).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectStatsEvent> {
+    let source = read_source(row, 11)?;
+    Ok(ConnectStatsEvent {
+        event_uuid: row.get(0)?,
+        source_device_id: row.get(1)?,
+        song_id: row.get(2)?,
+        timestamp_ms: row.get(3)?,
+        play_time_ms: row.get(4)?,
+        updated_at_ms: row.get(5)?,
+        song_meta: ConnectStatsSongMeta {
+            title: row.get(6)?,
+            artist: row.get(7)?,
+            album: row.get(8)?,
+            thumbnail_url: row.get(9)?,
+            duration_ms: row.get(10)?,
+            source,
+        },
+    })
+}
+
 fn row_to_cache_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<CacheObjectRecord> {
-    let source_raw: String = row.get(2)?;
-    let source: TrackSource = serde_json::from_value(serde_json::Value::String(source_raw))
-        .unwrap_or(TrackSource::Youtube);
+    let source = read_source(row, 2)?;
     Ok(CacheObjectRecord {
         atid: row.get(0)?,
         track_id: row.get(1)?,
         source,
         mime_type: row.get(3)?,
-        size_bytes: row.get::<_, i64>(4)?.max(0) as u64,
+        size_bytes: row.get(4)?,
         sha256: row.get(5)?,
         local_path: row.get(6)?,
-        created_at_ms: row.get::<_, i64>(7)?.max(0) as u64,
-        last_accessed_at_ms: row.get::<_, i64>(8)?.max(0) as u64,
+        created_at_ms: row.get(7)?,
+        last_accessed_at_ms: row.get(8)?,
         pinned: row.get::<_, i64>(9)? != 0,
     })
+}
+
+#[test]
+fn corrupted_rows_are_not_reinterpreted_as_valid_metadata() {
+    let mut db = CacheStore::open_in_memory().unwrap();
+    db.conn
+        .execute_batch(
+            "INSERT INTO cache_objects VALUES ('a','t','bogus','audio',1,'hash','path',0,0,0);
+ INSERT INTO cache_objects VALUES ('b','t','youtube','audio',-1,'hash','path',0,0,0);",
+        )
+        .unwrap();
+    assert!(db.get_cache_object("a").is_err());
+    assert!(db.get_cache_object("b").is_err());
+    assert!(db.evict_lru(0).is_err());
+    assert_eq!(
+        db.conn
+            .query_row("SELECT COUNT(*) FROM cache_objects", [], |row| row
+                .get::<_, usize>(0))
+            .unwrap(),
+        2
+    );
 }

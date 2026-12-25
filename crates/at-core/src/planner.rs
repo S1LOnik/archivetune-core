@@ -114,7 +114,7 @@ impl AutoMixPlanRaw {
             reason: reason.to_string(),
             style: AutoMixStyleRaw::EqualPower,
             transition_start_ms: anchor_ms,
-            transition_end_ms: anchor_ms + fade_ms,
+            transition_end_ms: anchor_ms.saturating_add(fade_ms),
             fade_ms,
             incoming_cue_ms: 0,
             incoming_playback_rate: 1.0,
@@ -163,6 +163,10 @@ pub fn plan_automix_with_style(
     gapless_album: bool,
     preferred_style: &str,
 ) -> AutoMixPlanRaw {
+    let current_track_duration_ms = current_track_duration_ms.max(0);
+    let next_track_duration_ms = next_track_duration_ms.max(0);
+    let fallback_fade_ms = fallback_fade_ms.max(0);
+    let min_fade_ms = min_fade_ms.clamp(0, MAX_OVERLAP_MS);
     let style_pref = AutoMixPreferredStyle::parse(preferred_style);
     let current_usable = current.is_some_and(|a| a.is_usable());
     let next_usable = next.is_some_and(|a| a.is_usable());
@@ -212,7 +216,7 @@ pub fn plan_automix_with_style(
             reason: "equal power preference".to_string(),
             style: AutoMixStyleRaw::EqualPower,
             transition_start_ms: outgoing_anchor,
-            transition_end_ms: outgoing_anchor + outgoing_fade_ms,
+            transition_end_ms: outgoing_anchor.saturating_add(outgoing_fade_ms),
             fade_ms: outgoing_fade_ms,
             incoming_cue_ms: incoming_cue,
             incoming_playback_rate: 1.0,
@@ -290,7 +294,7 @@ fn plan_beat_matched(
     min_fade_ms: i64,
 ) -> AutoMixPlanRaw {
     let beat_ms = current.beat_interval_ms;
-    if beat_ms <= 0.0 {
+    if !beat_ms.is_finite() || beat_ms < 1.0 {
         return AutoMixPlanRaw::fallback(fallback_fade_ms, outgoing_anchor, "no beat interval");
     }
 
@@ -319,7 +323,7 @@ fn plan_beat_matched(
     }
 
     let start_ms = align_to_downbeat(current, outgoing_anchor).max(outgoing_anchor);
-    let end_ms = start_ms + overlap_ms;
+    let end_ms = start_ms.saturating_add(overlap_ms);
 
     let rate_alignment = if next.bpm > 1.0 && current.bpm > 1.0 {
         (current.bpm / next.bpm).clamp(1.0 - MAX_RATE_ALIGNMENT, 1.0 + MAX_RATE_ALIGNMENT)
@@ -381,7 +385,7 @@ fn filter_ride_plan(
         reason: reason.to_string(),
         style: AutoMixStyleRaw::DjFilter,
         transition_start_ms: outgoing_anchor,
-        transition_end_ms: outgoing_anchor + fade_ms,
+        transition_end_ms: outgoing_anchor.saturating_add(fade_ms),
         fade_ms,
         incoming_cue_ms: incoming_cue,
         incoming_playback_rate: 1.0,
@@ -451,7 +455,7 @@ fn pick_mix_in_cue(analysis: &AutoMixAnalysisRaw, duration_ms: i64) -> i64 {
 fn align_to_downbeat(analysis: &AutoMixAnalysisRaw, ms: i64) -> i64 {
     let bar = analysis.downbeat_phase_ms;
     let interval = analysis.beat_interval_ms * 4.0;
-    if interval <= 0.0 || bar.is_nan() {
+    if !interval.is_finite() || interval < 1.0 || !bar.is_finite() {
         return ms;
     }
     let phase = (ms as f64 - bar) / interval;
@@ -459,7 +463,7 @@ fn align_to_downbeat(analysis: &AutoMixAnalysisRaw, ms: i64) -> i64 {
     let snapped_down = bar + phase.floor() * interval;
     let up = snapped.round() as i64;
     let down = snapped_down.round() as i64;
-    if (up - ms).abs() <= (down - ms).abs() {
+    if up.abs_diff(ms) <= down.abs_diff(ms) {
         up.max(0)
     } else {
         down.max(0)
@@ -480,8 +484,8 @@ fn vocal_clash_across(
     let mut clash = 0.0f64;
     for s in 0..steps {
         let offset = s as i64 * AUTO_MIX_CURVE_STEP_MS;
-        let a = current.vocal_at(current_start_ms + offset);
-        let b = next.vocal_at(next_cue_ms + offset);
+        let a = current.vocal_at(current_start_ms.saturating_add(offset));
+        let b = next.vocal_at(next_cue_ms.saturating_add(offset));
         clash += a.min(b) as f64;
     }
     (clash / steps as f64).clamp(0.0, 1.0)
@@ -489,14 +493,14 @@ fn vocal_clash_across(
 
 fn quietest_beat_fraction(analysis: &AutoMixAnalysisRaw, start_ms: i64, overlap_ms: i64) -> f64 {
     let beat = analysis.beat_interval_ms;
-    if beat <= 0.0 || overlap_ms <= 0 {
+    if !beat.is_finite() || beat < 1.0 || overlap_ms <= 0 {
         return 0.5;
     }
     let mut best_fraction = 0.5;
     let mut best_energy = f32::MAX;
     let mut t = 0.0f64;
     while t < overlap_ms as f64 {
-        let energy = analysis.energy_at(start_ms + t.round() as i64);
+        let energy = analysis.energy_at(start_ms.saturating_add(t.round() as i64));
         if energy < best_energy {
             best_energy = energy;
             best_fraction = t / overlap_ms as f64;

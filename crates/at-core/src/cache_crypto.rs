@@ -218,10 +218,15 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     let mut buf = 0u32;
     let mut bits = 0u8;
 
-    for b in clean {
-        if b == b'=' {
-            break;
-        }
+    let data_len = clean.iter().position(|&b| b == b'=').unwrap_or(clean.len());
+    let padding = &clean[data_len..];
+    if padding.len() > 2
+        || (!padding.is_empty() && !clean.len().is_multiple_of(4))
+        || padding.iter().any(|&b| b != b'=')
+    {
+        return Err("invalid base64 padding");
+    }
+    for &b in &clean[..data_len] {
         let val = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
@@ -236,6 +241,9 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
             bits -= 8;
             out.push(((buf >> bits) & 0xFF) as u8);
         }
+    }
+    if bits == 6 || buf & ((1 << bits) - 1) != 0 {
+        return Err("invalid base64 tail");
     }
     Ok(out)
 }

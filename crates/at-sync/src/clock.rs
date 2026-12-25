@@ -11,9 +11,30 @@ pub struct ClockSample {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(from = "ClockSnapshot")]
 pub struct ClockSync {
     max_samples: usize,
     samples: VecDeque<ClockSample>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClockSnapshot {
+    max_samples: usize,
+    samples: VecDeque<ClockSample>,
+}
+
+impl From<ClockSnapshot> for ClockSync {
+    fn from(mut snapshot: ClockSnapshot) -> Self {
+        let max_samples = snapshot.max_samples.max(1);
+        snapshot
+            .samples
+            .drain(..snapshot.samples.len().saturating_sub(max_samples));
+        Self {
+            max_samples,
+            samples: snapshot.samples,
+        }
+    }
 }
 
 impl Default for ClockSync {
@@ -39,7 +60,18 @@ impl ClockSync {
     ) -> ClockSample {
         let total_elapsed = t4_client_recv_ms.saturating_sub(t1_client_sent_ms);
         let server_proc = t3_server_sent_ms.saturating_sub(t2_server_recv_ms);
-        let rtt_ms = total_elapsed.saturating_sub(server_proc);
+        // A reversed clock or impossible processing interval must never win as zero RTT.
+        if t4_client_recv_ms < t1_client_sent_ms
+            || t3_server_sent_ms < t2_server_recv_ms
+            || server_proc > total_elapsed
+        {
+            return ClockSample {
+                offset_ms: self.estimated_offset_ms(),
+                rtt_ms: u64::MAX,
+                measured_at_ms: t4_client_recv_ms,
+            };
+        }
+        let rtt_ms = total_elapsed - server_proc;
 
         let offset_i128 = ((t2_server_recv_ms as i128 - t1_client_sent_ms as i128)
             + (t3_server_sent_ms as i128 - t4_client_recv_ms as i128))
@@ -75,6 +107,7 @@ impl ClockSync {
     pub fn estimated_offset_ms(&self) -> i64 {
         self.samples
             .iter()
+            .rev()
             .min_by_key(|s| s.rtt_ms)
             .map(|s| s.offset_ms)
             .unwrap_or(0)

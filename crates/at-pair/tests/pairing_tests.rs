@@ -46,6 +46,9 @@ fn noise_xx_handshake_and_encrypted_roundtrip() {
     let mut init = NoiseSession::new_initiator(&kp_init).expect("init session");
     let mut resp = NoiseSession::new_responder(&kp_resp).expect("resp session");
 
+    let oversize = vec![0; 65536];
+    assert!(init.write_message(&oversize).is_err());
+    assert!(resp.read_message(&oversize).is_err());
     // -> e
     let msg1 = init.write_message(b"").expect("msg1");
     let _ = resp.read_message(&msg1).expect("read msg1");
@@ -67,6 +70,9 @@ fn noise_xx_handshake_and_encrypted_roundtrip() {
     assert_eq!(t_init.remote_static_key(), Some(kp_resp.public_key));
     assert_eq!(t_resp.remote_static_key(), Some(kp_init.public_key));
 
+    assert!(t_init.encrypt(&oversize[..65520]).is_err());
+    assert!(t_resp.decrypt(&[0; 15]).is_err());
+    assert!(t_resp.decrypt(&oversize).is_err());
     let plaintext = b"hello encrypted connect v2 channel";
     let ct = t_init.encrypt(plaintext).expect("encrypt");
     assert_ne!(ct.as_slice(), plaintext);
@@ -102,6 +108,10 @@ fn device_registry_register_verify_revoke_and_persist() {
     assert_eq!(reg.list_active().len(), 1);
 
     let json = reg.to_json().expect("serialize registry");
+    let mut bad = serde_json::to_value(&reg).unwrap();
+    bad["devices"]["android-pixel"]["deviceId"] = "other".into();
+    assert!(serde_json::from_value::<DeviceRegistry>(bad).is_err());
+    assert!(DeviceRegistry::from_json(&json.replace(&rec.public_key_hex, "bad")).is_err());
     let mut restored = DeviceRegistry::from_json(&json).expect("deserialize registry");
     assert!(
         restored
@@ -109,6 +119,10 @@ fn device_registry_register_verify_revoke_and_persist() {
             .is_ok()
     );
 
+    restored
+        .verify_key("android-pixel", &kp.public_key, 1)
+        .unwrap();
+    assert_eq!(restored.list_active()[0].last_seen_at_ms, 1_700_000_002_000);
     assert!(restored.revoke_device("android-pixel"));
     assert!(
         restored
@@ -117,4 +131,28 @@ fn device_registry_register_verify_revoke_and_persist() {
     );
     assert!(restored.verify_by_public_key(&kp.public_key).is_none());
     assert!(restored.list_active().is_empty());
+}
+
+#[test]
+fn truncated_pairing_data_and_private_key_debug() {
+    let kp = NoiseKeypair::generate().unwrap();
+    assert!(!format!("{kp:?}").contains(&format!("{:?}", kp.private_key)));
+    for n in [0, 1, 32, 34] {
+        let session = Spake2Session::start(Spake2Role::Initiator, "123456", "a", "b");
+        assert!(session.finish(&vec![0; n]).is_err());
+    }
+    let mac = confirm_mac(&[1; 32], "a", b"context");
+    assert!(verify_confirm_mac(&[1; 32], "a", b"context", &mac[..31]).is_err());
+}
+
+#[test]
+fn registry_rejects_malformed_keys_even_for_revoked_devices() {
+    let mut registry = DeviceRegistry::new();
+    registry.register_device("a", "Phone", DevicePlatform::Android, &[1; 32], 1);
+    registry.revoke_device("a");
+    let mut snapshot = serde_json::to_value(registry).unwrap();
+    for key in ["ab".repeat(31), "ab".repeat(33), "zz".repeat(32)] {
+        snapshot["devices"]["a"]["publicKeyHex"] = key.into();
+        assert!(DeviceRegistry::from_json(&snapshot.to_string()).is_err());
+    }
 }
