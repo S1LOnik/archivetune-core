@@ -79,7 +79,14 @@ where
                 Ok(0)
             }
         }
-        serde_json::Value::String(s) => Ok(s.trim().parse::<i64>().unwrap_or(0).max(0) as u64),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if let Ok(u) = trimmed.parse::<u64>() {
+                Ok(u)
+            } else {
+                Ok(trimmed.parse::<i64>().unwrap_or(0).max(0) as u64)
+            }
+        }
         _ => Ok(0),
     }
 }
@@ -418,15 +425,18 @@ pub fn aggregate_unified_stats(
         accepted_locals.push(ev.clone());
     }
 
-    // Deduplicate remote items among themselves first (using ±120s merge), then filter by window
-    // and suppress any remote item that overlaps with a local play within ±180s.
-    let merged_remotes = merge_remote_history(remote_items, &[]);
+    // Filter remote items to the requested window before ±120s deduplication so out-of-window
+    // duplicates cannot shift an in-window play outside the window, then suppress overlaps with
+    // local plays within ±180s.
+    let window_remotes: Vec<RemoteHistoryItem> = remote_items
+        .iter()
+        .filter(|item| in_time_window(item.played_at_ms, window_start_ms, window_end_ms))
+        .cloned()
+        .collect();
+    let merged_remotes = merge_remote_history(&window_remotes, &[]);
     let mut accepted_events = accepted_locals.clone();
 
     for remote in merged_remotes {
-        if !in_time_window(remote.played_at_ms, window_start_ms, window_end_ms) {
-            continue;
-        }
         let overlaps_local = accepted_locals
             .iter()
             .any(|local| items_match_for_dedup(local, &remote, LOCAL_REMOTE_DEDUP_WINDOW_MS));
@@ -811,5 +821,54 @@ mod tests {
         // Inverted window returns empty stats
         let inverted = aggregate_unified_stats(&[], &items, 10_000, 1_000);
         assert_eq!(inverted.total_plays, 0);
+    }
+
+    #[test]
+    fn deserializes_u64_max_string_and_keeps_in_window_play_with_out_of_window_dup() {
+        let json = r#"[
+            {
+                "id": "u64max",
+                "title": "Big",
+                "artist": "Artist",
+                "durationMs": "18446744073709551615",
+                "playedAtMs": 5000,
+                "source": "youtube",
+                "sourceId": "big1"
+            }
+        ]"#;
+        let items: Vec<RemoteHistoryItem> = serde_json::from_str(json).expect("u64 max json");
+        assert_eq!(items[0].duration_ms, u64::MAX);
+
+        let remotes = vec![
+            RemoteHistoryItem {
+                id: "in-win".into(),
+                title: "Same Track".into(),
+                artist: "Artist".into(),
+                album: None,
+                thumbnail_url: None,
+                duration_ms: 180_000,
+                played_at_ms: 100_000,
+                source: HistorySource::Youtube,
+                device_name: None,
+                device_kind: DeviceKind::Remote,
+                source_id: "yt-same".into(),
+            },
+            RemoteHistoryItem {
+                id: "out-win".into(),
+                title: "Same Track".into(),
+                artist: "Artist".into(),
+                album: None,
+                thumbnail_url: None,
+                duration_ms: 180_000,
+                played_at_ms: 150_000,
+                source: HistorySource::Youtube,
+                device_name: None,
+                device_kind: DeviceKind::Remote,
+                source_id: "yt-same".into(),
+            },
+        ];
+        let stats = aggregate_unified_stats(&[], &remotes, 0, 120_000);
+        assert_eq!(stats.total_plays, 1);
+        assert_eq!(stats.total_listening_ms, 180_000);
     }
 }

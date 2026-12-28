@@ -115,6 +115,9 @@ pub fn parse_cue_timestamp_ms(ts: &str) -> Option<i64> {
     let mins: i64 = parts.next()?.parse().ok()?;
     let secs: i64 = parts.next()?.parse().ok()?;
     let frames: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
     if mins < 0 || !(0..60).contains(&secs) || !(0..75).contains(&frames) {
         return None;
     }
@@ -352,5 +355,11 @@ mod tests {
         assert_eq!(num, Some(4));
         assert_eq!(artist.as_deref(), Some("Daft Punk"));
         assert_eq!(title, "Instant Crush");
+    }
+
+    #[test]
+    fn rejects_cue_timestamp_with_extra_component() {
+        assert_eq!(parse_cue_timestamp_ms("01:02:03:04"), None);
+        assert_eq!(parse_cue_timestamp_ms("01:02:03"), Some(62_040));
     }
 }

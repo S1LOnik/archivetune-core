@@ -124,7 +124,9 @@ impl CacheStore {
         &mut self,
         events: &[ConnectStatsEvent],
     ) -> Result<MergeReport, CacheError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut report = MergeReport::default();
 
         {
@@ -345,7 +347,9 @@ impl CacheStore {
 
     /// Evicts unpinned objects in LRU order until total size <= `max_bytes`.
     pub fn evict_lru(&mut self, max_bytes: u64) -> Result<Vec<String>, CacheError> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut total = cache_bytes(&tx)?;
         let mut evicted = Vec::new();
         if total > max_bytes as u128 {

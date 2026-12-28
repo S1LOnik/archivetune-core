@@ -254,3 +254,62 @@ fn all_track_sources_round_trip_through_stats_and_cache_objects() {
         assert_eq!(rec.source, source);
     }
 }
+
+#[test]
+fn concurrent_wal_writers_merge_stats_and_evict_without_snapshot_error() {
+    let unique = format!(
+        "at_cache_wal_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("cache.sqlite");
+
+    // Seed schema before spawning concurrent writers
+    {
+        let init = CacheStore::open(&db_path).expect("open init");
+        init.upsert_cache_object(&CacheObjectRecord {
+            atid: "seed".into(),
+            track_id: "t-seed".into(),
+            source: TrackSource::Youtube,
+            mime_type: "audio/flac".into(),
+            size_bytes: 100,
+            sha256: "00".into(),
+            local_path: "/tmp/seed.flac".into(),
+            created_at_ms: 1,
+            last_accessed_at_ms: 1,
+            pinned: false,
+        })
+        .expect("seed cache object");
+    }
+
+    let p1 = db_path.clone();
+    let p2 = db_path.clone();
+    let t1 = std::thread::spawn(move || {
+        let mut s = CacheStore::open(&p1).expect("open t1");
+        for i in 0..20_u64 {
+            let ev = make_event(&format!("t1-{i}"), 10_000 + i, 1_000 + i, "d1");
+            s.merge_stats_events(&[ev]).expect("t1 merge");
+        }
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut s = CacheStore::open(&p2).expect("open t2");
+        for i in 0..20_u64 {
+            let ev = make_event(&format!("t2-{i}"), 20_000 + i, 1_000 + i, "d2");
+            s.merge_stats_events(&[ev]).expect("t2 merge");
+            let _ = s.evict_lru(50).expect("t2 evict");
+        }
+    });
+
+    t1.join().expect("t1 join");
+    t2.join().expect("t2 join");
+
+    let verify = CacheStore::open(&db_path).expect("open verify");
+    assert_eq!(verify.stats_totals().expect("totals").total_events, 40);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

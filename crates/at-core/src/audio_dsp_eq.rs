@@ -66,7 +66,10 @@ impl BiquadCoeffs {
             return Self::default();
         }
         let nyquist = sample_rate * 0.49;
-        let f0 = freq_hz.clamp(10.0, nyquist);
+        if nyquist <= 0.0 {
+            return Self::default();
+        }
+        let f0 = freq_hz.clamp(10.0_f64.min(nyquist), nyquist);
         let safe_q = q.clamp(0.1, 24.0);
         let clamped_gain = gain_db.clamp(-24.0, 24.0);
         if matches!(
@@ -414,6 +417,9 @@ fn default_eq_frequencies(band_count: usize) -> Vec<f64> {
 
 /// Applies Bauer stereophonic-to-binaural headphone crossfeed across interleaved stereo PCM.
 pub fn apply_stereo_crossfeed_f32(samples: &mut [f32], level: f32) {
+    if !level.is_finite() {
+        return;
+    }
     let amt = level.clamp(0.0, 0.5);
     if amt <= 1e-4 || samples.len() < 2 {
         return;
@@ -430,6 +436,9 @@ pub fn apply_stereo_crossfeed_f32(samples: &mut [f32], level: f32) {
 
 /// Adjusts stereo width (`0.0` = mono, `1.0` = unchanged, up to `2.0` = widened).
 pub fn apply_stereo_width_f32(samples: &mut [f32], width: f32) {
+    if !width.is_finite() {
+        return;
+    }
     let w = width.clamp(0.0, 2.0);
     if (w - 1.0).abs() < 1e-4 || samples.len() < 2 {
         return;
@@ -445,7 +454,7 @@ pub fn apply_stereo_width_f32(samples: &mut [f32], width: f32) {
 /// Estimates integrated EBU R128 / ITU-R BS.1770-4 loudness (LUFS) with K-weighting filters
 /// for mono or stereo normalized `f32` PCM buffers.
 pub fn estimate_integrated_lufs(interleaved: &[f32], sample_rate: i32, channels: usize) -> f64 {
-    if interleaved.is_empty() || sample_rate <= 0 || channels == 0 {
+    if interleaved.is_empty() || !(8_000..=768_000).contains(&sample_rate) || channels == 0 {
         return -70.0;
     }
     let sr = sample_rate as f64;
@@ -607,5 +616,30 @@ mod tests {
         ];
         assert!(eq.process_f32_in_place(&mut buf));
         assert!(buf.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn guards_low_sample_rate_huge_lufs_rate_and_nan_stereo_params() {
+        let coeffs = BiquadCoeffs::design(BiquadKind::Peaking, 1000.0, 1.0, 3.0, 10.0);
+        assert!(
+            [coeffs.b0, coeffs.b1, coeffs.b2, coeffs.a1, coeffs.a2]
+                .iter()
+                .all(|v| v.is_finite())
+        );
+
+        let zero_rate = BiquadCoeffs::design(BiquadKind::Peaking, 1000.0, 1.0, 3.0, 0.0);
+        assert_eq!(zero_rate.b0, 1.0);
+
+        assert_eq!(estimate_integrated_lufs(&[0.5, -0.5], i32::MAX, 2), -70.0);
+        assert_eq!(estimate_integrated_lufs(&[0.5, -0.5], 4_000, 2), -70.0);
+
+        let orig = [0.25_f32, -0.5_f32, 0.75_f32, -0.25_f32];
+        let mut crossfeed = orig;
+        apply_stereo_crossfeed_f32(&mut crossfeed, f32::NAN);
+        assert_eq!(crossfeed, orig);
+
+        let mut width = orig;
+        apply_stereo_width_f32(&mut width, f32::NAN);
+        assert_eq!(width, orig);
     }
 }

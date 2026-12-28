@@ -505,20 +505,33 @@ fn mpeg_sample_rate(version_bits: u8, sr_bits: u8) -> Option<i32> {
     }
 }
 
-fn mpeg_bitrate_kbps(version_bits: u8, br_bits: u8) -> Option<i32> {
+fn mpeg_bitrate_kbps(version_bits: u8, layer: u8, br_bits: u8) -> Option<i32> {
     if br_bits == 0 || br_bits == 15 {
         return None;
     }
-    let mpeg1_l3 = [
+    const MPEG1_L1: [i32; 16] = [
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+    ];
+    const MPEG1_L2: [i32; 16] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0,
+    ];
+    const MPEG1_L3: [i32; 16] = [
         0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
     ];
-    let mpeg2_l3 = [
+    const MPEG2_L1: [i32; 16] = [
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0,
+    ];
+    const MPEG2_L2_L3: [i32; 16] = [
         0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
     ];
-    if version_bits == 3 {
-        Some(mpeg1_l3[br_bits as usize])
-    } else {
-        Some(mpeg2_l3[br_bits as usize])
+    let idx = br_bits as usize;
+    match (version_bits, layer) {
+        (3, 3) => Some(MPEG1_L1[idx]),
+        (3, 2) => Some(MPEG1_L2[idx]),
+        (3, 1) => Some(MPEG1_L3[idx]),
+        (2 | 0, 3) => Some(MPEG2_L1[idx]),
+        (2 | 0, 2 | 1) => Some(MPEG2_L2_L3[idx]),
+        _ => None,
     }
 }
 
@@ -550,12 +563,13 @@ fn parse_mpeg_audio_only(data: &[u8], start_offset: usize) -> Option<AudioTagMet
     let ch_mode = (h[3] >> 6) & 0x03;
 
     let sample_rate = mpeg_sample_rate(version_bits, sr_bits)?;
-    let bitrate_kbps = mpeg_bitrate_kbps(version_bits, br_bits)?;
+    let bitrate_kbps = mpeg_bitrate_kbps(version_bits, layer, br_bits)?;
     let channels = if ch_mode == 3 { 1 } else { 2 };
-    let samples_per_frame = if version_bits == 3 && layer == 1 {
-        1152
-    } else {
-        576
+    let samples_per_frame = match (version_bits, layer) {
+        (_, 3) => 384,  // Layer I
+        (_, 2) => 1152, // Layer II
+        (3, 1) => 1152, // MPEG-1 Layer III
+        _ => 576,       // MPEG-2/2.5 Layer III
     };
 
     // Check Xing / Info header
@@ -2031,19 +2045,11 @@ pub fn write_flac_metadata_bytes<'a>(
     Ok(out)
 }
 
-/// Losslessly update metadata blocks of a native `.flac` file on disk atomically and return updated `RichAudioMetadata`.
-pub fn write_flac_metadata_file(
-    path: &Path,
-    spec: &FlacMetadataWriteSpec,
-) -> Result<RichAudioMetadata, MetadataError> {
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    let original = fs::read(path)
-        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
-    let updated = write_flac_metadata_bytes(&original, spec)?;
 
     let parent = path
         .parent()
@@ -2052,7 +2058,7 @@ pub fn write_flac_metadata_file(
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("track.flac");
+        .unwrap_or("output.bin");
     let pid = std::process::id();
 
     let (tmp_path, mut tmp_file) = loop {
@@ -2065,17 +2071,12 @@ pub fn write_flac_metadata_file(
         {
             Ok(file) => break (candidate, file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(MetadataError::Io(format!(
-                    "failed to create temp file {}: {e}",
-                    candidate.display()
-                )));
-            }
+            Err(e) => return Err(e),
         }
     };
 
     let write_res = tmp_file
-        .write_all(&updated)
+        .write_all(bytes)
         .and_then(|()| tmp_file.sync_all())
         .and_then(|()| {
             drop(tmp_file);
@@ -2083,12 +2084,25 @@ pub fn write_flac_metadata_file(
         });
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(MetadataError::Io(format!(
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Losslessly update metadata blocks of a native `.flac` file on disk atomically and return updated `RichAudioMetadata`.
+pub fn write_flac_metadata_file(
+    path: &Path,
+    spec: &FlacMetadataWriteSpec,
+) -> Result<RichAudioMetadata, MetadataError> {
+    let original = fs::read(path)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let updated = write_flac_metadata_bytes(&original, spec)?;
+    write_file_atomic(path, &updated).map_err(|e| {
+        MetadataError::Io(format!(
             "failed to atomically write {}: {e}",
             path.display()
-        )));
-    }
-
+        ))
+    })?;
     Ok(read_audio_metadata_bytes(&updated, Some("flac")))
 }
 
@@ -2354,5 +2368,44 @@ mod round_trip_tests {
             parse_image_dimensions(&jpg),
             Some((1200, 1200, "image/jpeg"))
         );
+    }
+
+    #[test]
+    fn parses_mpeg_layer1_layer2_and_mpeg2_layer3_bitrates_and_xing_duration() {
+        // Helper to build a minimal MPEG frame with Xing frame count
+        fn make_mpeg_xing(
+            version_bits: u8,
+            layer: u8,
+            br_idx: u8,
+            sr_idx: u8,
+            frames: u32,
+        ) -> Vec<u8> {
+            let mut buf = vec![0u8; 128];
+            buf[0] = 0xFF;
+            buf[1] = 0xE0 | (version_bits << 3) | (layer << 1) | 0x01;
+            buf[2] = (br_idx << 4) | (sr_idx << 2);
+            buf[3] = 0x00; // stereo
+            let side_info = if version_bits == 3 { 32 } else { 17 };
+            let xing = 4 + side_info;
+            buf[xing..xing + 4].copy_from_slice(b"Xing");
+            buf[xing + 4..xing + 8].copy_from_slice(&1u32.to_be_bytes());
+            buf[xing + 8..xing + 12].copy_from_slice(&frames.to_be_bytes());
+            buf
+        }
+
+        // MPEG-1 Layer I, br_idx=4 -> 128 kbps, 44100 Hz, 384 samples/frame * 100 frames
+        let l1 = parse_mpeg_audio_only(&make_mpeg_xing(3, 3, 4, 0, 100), 0).unwrap();
+        assert_eq!(l1.bitrate_kbps, Some(128));
+        assert_eq!(l1.duration_ms, Some((100 * 384 * 1000) / 44_100));
+
+        // MPEG-1 Layer II, br_idx=9 -> 160 kbps, 44100 Hz, 1152 samples/frame * 100 frames
+        let l2 = parse_mpeg_audio_only(&make_mpeg_xing(3, 2, 9, 0, 100), 0).unwrap();
+        assert_eq!(l2.bitrate_kbps, Some(160));
+        assert_eq!(l2.duration_ms, Some((100 * 1152 * 1000) / 44_100));
+
+        // MPEG-2 Layer III, br_idx=8 -> 64 kbps, 22050 Hz, 576 samples/frame * 100 frames
+        let m2l3 = parse_mpeg_audio_only(&make_mpeg_xing(2, 1, 8, 0, 100), 0).unwrap();
+        assert_eq!(m2l3.bitrate_kbps, Some(64));
+        assert_eq!(m2l3.duration_ms, Some((100 * 576 * 1000) / 22_050));
     }
 }

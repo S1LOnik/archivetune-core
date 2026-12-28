@@ -43,16 +43,65 @@ pub fn extract_dash_segment_urls(manifest_xml: &str) -> Result<Vec<String>, &'st
         return Err("TIDAL DASH manifest listed no media segments");
     }
 
+    let start_number = match first_xml_attr(&cleaned, "startNumber") {
+        Some(raw) => raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "TIDAL DASH manifest had invalid startNumber")?,
+        None => 1,
+    };
+
     let capacity = segment_count
         .checked_add(1)
         .ok_or("TIDAL DASH manifest exceeded maximum segment count")?;
     let mut urls = Vec::with_capacity(capacity);
     urls.push(resolve_dash_url(&base_url, &init));
-    for idx in 1..=segment_count {
-        let filled = media_template.replace("$Number$", &idx.to_string());
+    for offset in 0..segment_count {
+        let number = start_number
+            .checked_add(offset as u64)
+            .ok_or("TIDAL DASH manifest segment number overflow")?;
+        let filled = format_dash_number_template(&media_template, number);
         urls.push(resolve_dash_url(&base_url, &filled));
     }
     Ok(urls)
+}
+
+fn format_dash_number_template(template: &str, number: u64) -> String {
+    let mut out = String::with_capacity(template.len() + 8);
+    let mut rest = template;
+    while let Some(idx) = rest.find("$Number") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + "$Number".len()..];
+        if let Some(after_dollar) = after.strip_prefix('$') {
+            out.push_str(&number.to_string());
+            rest = after_dollar;
+        } else if let Some(after_fmt) = after.strip_prefix('%')
+            && let Some(end_d) = after_fmt.find("d$")
+        {
+            let spec = &after_fmt[..end_d];
+            if spec.is_empty() {
+                out.push_str(&number.to_string());
+                rest = &after_fmt[end_d + 2..];
+            } else if let Some(width_str) = spec.strip_prefix('0')
+                && !width_str.is_empty()
+                && width_str.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(w) = width_str.parse::<usize>()
+                && w <= 20
+            {
+                use std::fmt::Write;
+                let _ = write!(out, "{number:0w$}");
+                rest = &after_fmt[end_d + 2..];
+            } else {
+                out.push_str("$Number");
+                rest = after;
+            }
+        } else {
+            out.push_str("$Number");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn sanitize_xml_entities(input: &str) -> String {
@@ -614,5 +663,35 @@ mod tests {
             "</SegmentTemplate></Representation></AdaptationSet></Period></MPD>"
         );
         assert!(extract_dash_segment_urls(huge_mpd).is_err());
+    }
+
+    #[test]
+    fn formats_dash_start_number_and_rejects_invalid_start_number() {
+        let mpd = concat!(
+            "<MPD><Period><AdaptationSet><Representation>",
+            "<BaseURL>https://cdn.example.com/track/</BaseURL>",
+            "<SegmentTemplate startNumber=\"5\" initialization=\"init.mp4\" media=\"seg_$Number%04d$.m4s\">",
+            "<SegmentTimeline><S d=\"1000\" r=\"2\"/></SegmentTimeline>",
+            "</SegmentTemplate></Representation></AdaptationSet></Period></MPD>"
+        );
+        let urls = extract_dash_segment_urls(mpd).expect("valid startNumber mpd");
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example.com/track/init.mp4",
+                "https://cdn.example.com/track/seg_0005.m4s",
+                "https://cdn.example.com/track/seg_0006.m4s",
+                "https://cdn.example.com/track/seg_0007.m4s",
+            ]
+        );
+
+        let bad_mpd = concat!(
+            "<MPD><Period><AdaptationSet><Representation>",
+            "<BaseURL>https://cdn.example.com/track/</BaseURL>",
+            "<SegmentTemplate startNumber=\"abc\" initialization=\"init.mp4\" media=\"seg_$Number$.m4s\">",
+            "<SegmentTimeline><S d=\"1000\"/></SegmentTimeline>",
+            "</SegmentTemplate></Representation></AdaptationSet></Period></MPD>"
+        );
+        assert!(extract_dash_segment_urls(bad_mpd).is_err());
     }
 }

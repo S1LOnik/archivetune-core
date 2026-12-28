@@ -158,15 +158,18 @@ fn parse_metadata_tag(trimmed: &str) -> Option<(&str, &str)> {
 
 fn parse_word_timings(body: &str) -> Vec<TimedWord> {
     let mut words = Vec::new();
-    let mut rest = body;
-    while let Some(open) = rest.find('(') {
-        let text_part = &rest[..open];
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find(')') else {
+    let mut token_start = 0usize;
+    let mut scan = 0usize;
+    while let Some(open_rel) = body[scan..].find('(') {
+        let open = scan + open_rel;
+        let after_open = open + 1;
+        let Some(close_rel) = body[after_open..].find(')') else {
             break;
         };
-        let timing_spec = &after_open[..close];
+        let close = after_open + close_rel;
+        let timing_spec = &body[after_open..close];
         if let Some((start_ms, dur_ms)) = parse_word_tuple(timing_spec) {
+            let text_part = &body[token_start..open];
             if !text_part.is_empty() {
                 words.push(TimedWord {
                     text: text_part.to_string(),
@@ -174,10 +177,11 @@ fn parse_word_timings(body: &str) -> Vec<TimedWord> {
                     duration_ms: dur_ms,
                 });
             }
-            rest = &after_open[close + 1..];
+            token_start = close + 1;
+            scan = token_start;
         } else {
             // Keep characters up to closing paren inside next word token if parenthesized literal
-            break;
+            scan = close + 1;
         }
     }
     words
@@ -582,5 +586,17 @@ mod tests {
         let qrc = "[65000,2000]Test(65000,500)ing(65500,1500)";
         let lrc = qrc_to_enhanced_lrc(qrc);
         assert_eq!(lrc.trim(), "[01:05.00]<01:05.00>Test<01:05.50>ing");
+    }
+
+    #[test]
+    fn preserves_literal_parentheses_before_word_timings() {
+        let qrc = "[1000,1000]Hello (yeah)(1000,500) world(1500,500)";
+        let lines = parse_qrc(qrc);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[0].text, "Hello (yeah)");
+        assert!((lines[0].words[0].start_time - 1.0).abs() < 1e-6);
+        assert_eq!(lines[0].words[1].text, " world");
+        assert!((lines[0].words[1].start_time - 1.5).abs() < 1e-6);
     }
 }

@@ -239,6 +239,9 @@ impl QueueCrdt {
                     let id = item_id.as_str();
                     tracks.insert(id, track);
                     removed.remove(id);
+                    if after_item_id.as_ref() == Some(item_id) && order.contains(&id) {
+                        continue;
+                    }
                     order.retain(|existing| *existing != id);
                     insert_after(&mut order, id, after_item_id.as_deref());
                 }

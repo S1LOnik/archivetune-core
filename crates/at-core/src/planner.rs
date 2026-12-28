@@ -80,14 +80,15 @@ fn curve_value_at(curve: &[f32], ms: i64) -> f32 {
     if curve.is_empty() {
         return 0.0;
     }
-    let index = (ms / AUTO_MIX_CURVE_STEP_MS) as isize;
-    if index < 0 {
+    let val = if ms < 0 {
         curve[0]
-    } else if (index as usize) < curve.len() {
-        curve[index as usize]
     } else {
-        curve[curve.len() - 1]
-    }
+        match usize::try_from(ms / AUTO_MIX_CURVE_STEP_MS) {
+            Ok(idx) if idx < curve.len() => curve[idx],
+            _ => curve[curve.len() - 1],
+        }
+    };
+    if val.is_finite() { val } else { 0.0 }
 }
 
 #[derive(Debug, Clone)]
@@ -242,11 +243,12 @@ pub fn plan_automix_with_style(
         );
     }
 
-    let tempo_ratio = if cur.bpm > 1.0 && nxt.bpm > 1.0 {
-        nxt.bpm / cur.bpm
-    } else {
-        1.0
-    };
+    let tempo_ratio =
+        if cur.bpm.is_finite() && nxt.bpm.is_finite() && cur.bpm > 1.0 && nxt.bpm > 1.0 {
+            nxt.bpm / cur.bpm
+        } else {
+            1.0
+        };
 
     let beat_matchable = matches!(
         style_pref,
@@ -322,14 +324,18 @@ fn plan_beat_matched(
         );
     }
 
-    let start_ms = align_to_downbeat(current, outgoing_anchor).max(outgoing_anchor);
+    let max_start_ms = outgoing_anchor.saturating_add(available_ms.max(0));
+    let start_ms = align_to_downbeat(current, outgoing_anchor)
+        .max(outgoing_anchor)
+        .min(max_start_ms);
     let end_ms = start_ms.saturating_add(overlap_ms);
 
-    let rate_alignment = if next.bpm > 1.0 && current.bpm > 1.0 {
-        (current.bpm / next.bpm).clamp(1.0 - MAX_RATE_ALIGNMENT, 1.0 + MAX_RATE_ALIGNMENT)
-    } else {
-        1.0
-    };
+    let rate_alignment =
+        if next.bpm.is_finite() && current.bpm.is_finite() && next.bpm > 1.0 && current.bpm > 1.0 {
+            (current.bpm / next.bpm).clamp(1.0 - MAX_RATE_ALIGNMENT, 1.0 + MAX_RATE_ALIGNMENT)
+        } else {
+            1.0
+        };
 
     let bass_swap_fraction = quietest_beat_fraction(current, start_ms, overlap_ms);
 
@@ -453,14 +459,27 @@ fn pick_mix_in_cue(analysis: &AutoMixAnalysisRaw, duration_ms: i64) -> i64 {
 }
 
 fn align_to_downbeat(analysis: &AutoMixAnalysisRaw, ms: i64) -> i64 {
+    const MAX_SAFE_MS: f64 = 1e15;
     let bar = analysis.downbeat_phase_ms;
     let interval = analysis.beat_interval_ms * 4.0;
-    if !interval.is_finite() || interval < 1.0 || !bar.is_finite() {
+    if !interval.is_finite()
+        || interval < 1.0
+        || interval > MAX_SAFE_MS
+        || !bar.is_finite()
+        || bar.abs() > MAX_SAFE_MS
+    {
         return ms;
     }
     let phase = (ms as f64 - bar) / interval;
     let snapped = bar + phase.ceil() * interval;
     let snapped_down = bar + phase.floor() * interval;
+    if !snapped.is_finite()
+        || !snapped_down.is_finite()
+        || snapped.abs() > MAX_SAFE_MS
+        || snapped_down.abs() > MAX_SAFE_MS
+    {
+        return ms;
+    }
     let up = snapped.round() as i64;
     let down = snapped_down.round() as i64;
     if up.abs_diff(ms) <= down.abs_diff(ms) {
@@ -697,5 +716,36 @@ mod tests {
             "expected high vocal clash when both tracks have vocals, got {}",
             loud_plan.vocal_overlap
         );
+    }
+
+    #[test]
+    fn guards_extreme_curve_indices_nonfinite_bpm_and_huge_downbeat_phase() {
+        assert_eq!(curve_value_at(&[0.2, 0.8], i64::MIN), 0.2);
+        assert_eq!(curve_value_at(&[0.2, 0.8], i64::MAX), 0.8);
+        assert_eq!(curve_value_at(&[f32::NAN, f32::INFINITY], 0), 0.0);
+        assert_eq!(curve_value_at(&[f32::NAN, f32::INFINITY], 500), 0.0);
+
+        let energy = vec![0.7f32; 720];
+        let vocal = vec![0.1f32; 720];
+        let mix_in = [2_000i64];
+        let mix_out = [170_000i64];
+        let cur = make_analysis(f64::INFINITY, 0.8, &energy, &vocal, &mix_in, &mix_out);
+        let nxt = make_analysis(120.0, 0.8, &energy, &vocal, &mix_in, &mix_out);
+        let plan = plan_automix_with_style(
+            Some(&cur),
+            Some(&nxt),
+            180_000,
+            180_000,
+            150_000,
+            6_000,
+            2_000,
+            false,
+            "auto",
+        );
+        assert!(plan.incoming_playback_rate.is_finite());
+
+        let mut huge_phase = make_analysis(120.0, 0.8, &energy, &vocal, &mix_in, &mix_out);
+        huge_phase.downbeat_phase_ms = 1e20;
+        assert_eq!(align_to_downbeat(&huge_phase, 12_345), 12_345);
     }
 }

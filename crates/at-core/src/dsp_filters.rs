@@ -133,6 +133,11 @@ impl SvfFilterProcessor {
         let band = self.low_band[channel];
         let new_low = low + self.low_f * band;
         let new_band = band + self.low_f * (input - new_low - DAMPING * band);
+        if !new_low.is_finite() || !new_band.is_finite() {
+            self.low_low[channel] = 0.0;
+            self.low_band[channel] = 0.0;
+            return 0.0;
+        }
         self.low_low[channel] = new_low;
         self.low_band[channel] = new_band;
         new_low
@@ -144,9 +149,15 @@ impl SvfFilterProcessor {
         let band = self.high_band[channel];
         let new_low = low + self.high_f * band;
         let new_band = band + self.high_f * (input - new_low - DAMPING * band);
+        let out = input - new_low - DAMPING * new_band;
+        if !new_low.is_finite() || !new_band.is_finite() || !out.is_finite() {
+            self.high_low[channel] = 0.0;
+            self.high_band[channel] = 0.0;
+            return 0.0;
+        }
         self.high_low[channel] = new_low;
         self.high_band[channel] = new_band;
-        input - new_low - DAMPING * new_band
+        out
     }
 
     /// Processes interleaved 16-bit PCM samples in-place.
@@ -260,22 +271,24 @@ pub fn smooth_curve(curve: &[f32], span: usize) -> Vec<f32> {
     }
     let len = curve.len();
     let mut out = vec![0.0f32; len];
-    let mut acc = 0.0f32;
+    let mut acc = 0.0f64;
     let mut count = 0usize;
     let span = span.min(len - 1);
+    let sanitize = |v: f32| if v.is_finite() { v as f64 } else { 0.0 };
     for &v in &curve[..=span] {
-        acc += v;
+        acc += sanitize(v);
         count += 1;
     }
     for (idx, value) in out.iter_mut().enumerate() {
-        *value = if count > 0 { acc / (count as f32) } else { 0.0 };
+        let avg = if count > 0 { acc / (count as f64) } else { 0.0 };
+        *value = if avg.is_finite() { avg as f32 } else { 0.0 };
         let add = idx + span + 1;
         if add < len {
-            acc += curve[add];
+            acc += sanitize(curve[add]);
             count += 1;
         }
         if let Some(rem) = idx.checked_sub(span) {
-            acc -= curve[rem];
+            acc -= sanitize(curve[rem]);
             count -= 1;
         }
     }
@@ -287,7 +300,10 @@ pub fn normalize_vocal_curve(raw: &[f32]) -> Vec<f32> {
     if raw.is_empty() {
         return Vec::new();
     }
-    let mut sorted = raw.to_vec();
+    let mut sorted: Vec<f32> = raw.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return vec![0.5f32; raw.len()];
+    }
     sorted.sort_by(f32::total_cmp);
     let median = sorted[sorted.len() / 2];
     let p95 = sorted[(sorted.len() * 19) / 20];
@@ -296,7 +312,13 @@ pub fn normalize_vocal_curve(raw: &[f32]) -> Vec<f32> {
         return vec![0.5f32; raw.len()];
     }
     raw.iter()
-        .map(|&v| ((v - median) / spread).clamp(0.0, 1.0))
+        .map(|&v| {
+            if v.is_finite() {
+                ((v - median) / spread).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
         .collect()
 }
 
@@ -702,5 +724,26 @@ mod tests {
         assert!(actual.process_f32_in_place(&mut samples));
         assert!(expected.process_f32_in_place(&mut finite));
         assert_eq!(samples, finite);
+    }
+
+    #[test]
+    fn svf_and_curve_helpers_recover_from_extreme_and_nonfinite_values() {
+        let mut svf = SvfFilterProcessor::new(1, 48_000).unwrap();
+        svf.set_cutoffs(800.0, 220.0);
+        let mut samples = [f32::MAX, -f32::MAX, 0.5, 0.25, -0.25];
+        assert!(svf.process_f32_in_place(&mut samples));
+        assert!(samples.iter().all(|v| v.is_finite()));
+
+        let smoothed = smooth_curve(&[1.0, f32::NAN, f32::INFINITY, 2.0], 1);
+        assert!(smoothed.iter().all(|v| v.is_finite()));
+        assert!((smoothed[0] - 0.5).abs() < 1e-5);
+        assert!((smoothed[1] - (1.0 / 3.0)).abs() < 1e-5);
+
+        let norm = normalize_vocal_curve(&[0.0, 1.0, 2.0, f32::NAN, f32::INFINITY]);
+        assert_eq!(norm.len(), 5);
+        assert!(norm.iter().all(|v| v.is_finite()));
+        assert_eq!(norm[3], 0.0);
+        assert_eq!(norm[4], 0.0);
+        assert!(norm[2] > norm[0]);
     }
 }

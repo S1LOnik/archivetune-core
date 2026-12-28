@@ -247,16 +247,20 @@ fn evaluate_candidate(
     for iv in sorted_intervals {
         let s_ms = (iv.start_ms as f64) / tempo_ratio + (offset_ms as f64);
         let e_ms = (iv.end_ms as f64) / tempo_ratio + (offset_ms as f64);
-        let s_raw = (s_ms / hop_f).floor() as isize;
-        let e_raw = (e_ms / hop_f).ceil() as isize;
-        let raw_len = (e_raw - s_raw).max(1) as usize;
-        total_mapped_frames += raw_len;
-
-        if e_raw <= 0 || s_raw >= n as isize {
+        if !s_ms.is_finite() || !e_ms.is_finite() {
             continue;
         }
-        let a = s_raw.clamp(0, n as isize) as usize;
-        let b = e_raw.clamp(0, n as isize) as usize;
+        let s_raw = (s_ms / hop_f).floor() as i64;
+        let e_raw = (e_ms / hop_f).ceil() as i64;
+        let raw_len = usize::try_from(e_raw.saturating_sub(s_raw).max(1)).unwrap_or(usize::MAX);
+        total_mapped_frames = total_mapped_frames.saturating_add(raw_len);
+
+        let n_i64 = n as i64;
+        if e_raw <= 0 || s_raw >= n_i64 {
+            continue;
+        }
+        let a = s_raw.clamp(0, n_i64) as usize;
+        let b = e_raw.clamp(0, n_i64) as usize;
         if b <= a {
             continue;
         }
@@ -723,5 +727,26 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn evaluate_candidate_handles_u32_max_intervals_without_overflow() {
+        let env: Vec<f64> = (0..40)
+            .map(|i| if i % 2 == 0 { 0.1 } else { 0.9 })
+            .collect();
+        let stats = EnvelopeStats::from_envelope(&env).expect("valid envelope");
+        let intervals = [
+            LyricIntervalMs {
+                start_ms: 0,
+                end_ms: u32::MAX,
+            },
+            LyricIntervalMs {
+                start_ms: u32::MAX - 10,
+                end_ms: u32::MAX,
+            },
+        ];
+        let (score, coverage) = evaluate_candidate(&stats, &intervals, 0.5, 0);
+        assert!(score.is_finite());
+        assert!(coverage.is_finite());
     }
 }

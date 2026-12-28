@@ -192,3 +192,13 @@ fn restored_clock_discards_old_low_rtt_samples_outside_window() {
     restored.record_ws_pong(30, 64, 38);
     assert_eq!(restored.estimated_offset_ms(), 20);
 }
+
+#[test]
+fn self_anchored_insert_keeps_existing_item_position() {
+    let mut crdt = QueueCrdt::new("peer-a");
+    crdt.local_insert("a", None, make_track("t1"));
+    crdt.local_insert("b", Some("a".to_string()), make_track("t2"));
+    crdt.local_insert("a", Some("a".to_string()), make_track("t1"));
+    let ids: Vec<String> = crdt.materialize().into_iter().map(|i| i.item_id).collect();
+    assert_eq!(ids, vec!["a", "b"]);
+}

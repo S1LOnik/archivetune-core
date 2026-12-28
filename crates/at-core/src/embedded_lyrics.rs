@@ -261,7 +261,11 @@ fn parse_id3_lyrics_breakdown_from_file(bytes: &[u8]) -> Option<EmbeddedLyricsBr
     let mut synced = None;
     let mut plain = None;
     while offset < frame_bytes.len() {
-        let (id, frame_size, payload_offset) = read_id3_frame(&frame_bytes, offset, major_version)?;
+        let Some((id, frame_size, payload_offset)) =
+            read_id3_frame(&frame_bytes, offset, major_version)
+        else {
+            break;
+        };
         if frame_size == 0
             || payload_offset
                 .checked_add(frame_size)
@@ -738,6 +742,22 @@ fn parse_mp4_data_item(bytes: &[u8]) -> Option<String> {
 }
 
 fn decode_mp4_payload(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let utf16 = decode_utf16_bom(bytes);
+        let cleaned_utf16 = utf16.strip_prefix('\u{FEFF}').unwrap_or(&utf16);
+        let trimmed_utf16 = cleaned_utf16.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        return (!trimmed_utf16.is_empty()).then(|| trimmed_utf16.to_string());
+    }
+
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        let cleaned = utf8.strip_prefix('\u{FEFF}').unwrap_or(utf8);
+        let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        let null_count = trimmed.chars().filter(|&c| c == '\0').count();
+        if null_count <= trimmed.len() / 8 && !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
     let utf8 = String::from_utf8_lossy(bytes).into_owned();
     let cleaned_utf8 = utf8.strip_prefix('\u{FEFF}').unwrap_or(&utf8);
     let trimmed_utf8 = cleaned_utf8.trim_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -1086,5 +1106,49 @@ mod tests {
         frame.extend_from_slice(&[0x03, b'e', b'n', b'g', 0x00]);
         frame.extend_from_slice(b"should not parse");
         assert_eq!(parse_id3_lyrics(&frame, 3), None);
+    }
+
+    #[test]
+    fn preserves_id3_uslt_before_trailing_garbage_and_decodes_utf16_bom_cyrillic() {
+        let mut frames = b"USLT".to_vec();
+        let payload = [
+            0x03, b'e', b'n', b'g', 0x00, b'H', b'e', b'l', b'l', b'o', b'\n', b'W', b'o', b'r',
+            b'l', b'd',
+        ];
+        frames.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&[0x00, 0x00]);
+        frames.extend_from_slice(&payload);
+        // Trailing malformed/padding frame header that would fail read_id3_frame
+        frames.extend_from_slice(b"XXXX\xFF\xFF\xFF\xFF\x00\x00");
+
+        let size = frames.len() as u32;
+        let synchsafe = [
+            ((size >> 21) & 0x7F) as u8,
+            ((size >> 14) & 0x7F) as u8,
+            ((size >> 7) & 0x7F) as u8,
+            (size & 0x7F) as u8,
+        ];
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3");
+        tag.extend_from_slice(&[3, 0, 0]);
+        tag.extend_from_slice(&synchsafe);
+        tag.extend_from_slice(&frames);
+
+        let breakdown = parse_id3_lyrics_breakdown_from_file(&tag).expect("uslt preserved");
+        assert!(breakdown.has_plain);
+        assert_eq!(breakdown.plain_lyrics.as_deref(), Some("Hello\nWorld"));
+
+        let text = "Привет";
+        let mut utf16le = vec![0xFF, 0xFE];
+        for cu in text.encode_utf16() {
+            utf16le.extend_from_slice(&cu.to_le_bytes());
+        }
+        assert_eq!(decode_mp4_payload(&utf16le).as_deref(), Some(text));
+
+        let mut utf16be = vec![0xFE, 0xFF];
+        for cu in text.encode_utf16() {
+            utf16be.extend_from_slice(&cu.to_be_bytes());
+        }
+        assert_eq!(decode_mp4_payload(&utf16be).as_deref(), Some(text));
     }
 }

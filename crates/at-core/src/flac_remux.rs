@@ -2167,7 +2167,7 @@ pub fn remux_fmp4_to_flac(
         fs::create_dir_all(parent)
             .map_err(|e| RemuxError::Io(format!("Failed to create output directory: {e}")))?;
     }
-    fs::write(output_path, &out_bytes)
+    crate::audio_tags::write_file_atomic(output_path, &out_bytes)
         .map_err(|e| RemuxError::Io(format!("Failed to write output FLAC: {e}")))?;
     Ok(result)
 }
@@ -2695,5 +2695,37 @@ mod tests {
         let integrity = verify_flac_integrity_bytes(&native);
         assert!(!integrity.valid);
         assert_eq!(integrity.crc_mismatches, 1);
+    }
+
+    #[test]
+    fn remux_file_writes_atomically_and_preserves_existing_output_on_error() {
+        let unique = format!(
+            "at_remux_atomic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+        let good_in = dir.join("good.flac");
+        let bad_in = dir.join("bad.bin");
+        let out = dir.join("out.flac");
+
+        let samples: Vec<i16> = vec![123; 2048];
+        let native = build_native_flac_from_i16(&samples, 44_100, 1024);
+        fs::write(&good_in, &native).unwrap();
+        fs::write(&bad_in, b"not a valid flac or fmp4").unwrap();
+
+        let res = remux_fmp4_to_flac(&good_in, &out).expect("good remux succeeds");
+        assert_eq!(res.total_samples, 2048);
+        let good_bytes = fs::read(&out).unwrap();
+        assert!(good_bytes.starts_with(b"fLaC"));
+
+        assert!(remux_fmp4_to_flac(&bad_in, &out).is_err());
+        assert_eq!(fs::read(&out).unwrap(), good_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
