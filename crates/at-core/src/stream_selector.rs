@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use crate::track_matching::normalize;
 use crate::ttml_parser::unescape_xml;
 
+const MAX_DASH_SEGMENTS: usize = 50_000;
+
 /// Extracts DASH MPD segment URLs (`SegmentList`, `SegmentTemplate` + `SegmentTimeline`,
 /// or direct `BaseURL`), mirroring `TidalAudioProvider.extractDashSegmentUrls`.
 pub fn extract_dash_segment_urls(manifest_xml: &str) -> Result<Vec<String>, &'static str> {
@@ -36,12 +38,15 @@ pub fn extract_dash_segment_urls(manifest_xml: &str) -> Result<Vec<String>, &'st
         return Err("TIDAL DASH manifest had no initialization/media templates");
     }
 
-    let segment_count = count_segment_timeline_entries(&cleaned);
+    let segment_count = count_segment_timeline_entries(&cleaned)?;
     if segment_count == 0 {
         return Err("TIDAL DASH manifest listed no media segments");
     }
 
-    let mut urls = Vec::with_capacity(segment_count + 1);
+    let capacity = segment_count
+        .checked_add(1)
+        .ok_or("TIDAL DASH manifest exceeded maximum segment count")?;
+    let mut urls = Vec::with_capacity(capacity);
     urls.push(resolve_dash_url(&base_url, &init));
     for idx in 1..=segment_count {
         let filled = media_template.replace("$Number$", &idx.to_string());
@@ -160,7 +165,7 @@ fn extract_all_tag_attrs(xml: &str, tag_name: &str, attr_name: &str) -> Vec<Stri
     results
 }
 
-fn count_segment_timeline_entries(xml: &str) -> usize {
+fn count_segment_timeline_entries(xml: &str) -> Result<usize, &'static str> {
     let lower = xml.to_ascii_lowercase();
     let mut total = 0usize;
     let mut pos = 0usize;
@@ -172,18 +177,30 @@ fn count_segment_timeline_entries(xml: &str) -> usize {
         {
             let tag = &xml[abs..abs + gt_rel];
             if first_xml_attr(tag, "d").is_some() {
-                let repeat = first_xml_attr(tag, "r")
-                    .and_then(|r| r.parse::<isize>().ok())
-                    .filter(|&r| r > 0)
-                    .unwrap_or(0) as usize;
-                total = total.saturating_add(repeat + 1);
+                let repeat = match first_xml_attr(tag, "r") {
+                    Some(r_str) => match r_str.trim().parse::<isize>() {
+                        Ok(r) if r > 0 => r as usize,
+                        Ok(_) => 0,
+                        Err(_) => {
+                            return Err("TIDAL DASH manifest exceeded maximum segment count");
+                        }
+                    },
+                    None => 0,
+                };
+                let add = repeat
+                    .checked_add(1)
+                    .ok_or("TIDAL DASH manifest exceeded maximum segment count")?;
+                total = total
+                    .checked_add(add)
+                    .filter(|&n| n <= MAX_DASH_SEGMENTS)
+                    .ok_or("TIDAL DASH manifest exceeded maximum segment count")?;
             }
             pos = abs + gt_rel + 1;
             continue;
         }
         pos = abs + 2;
     }
-    total
+    Ok(total)
 }
 
 fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
@@ -576,5 +593,26 @@ mod tests {
         assert!((s_exact - 1.0).abs() < 1e-9);
         assert!(s_typo > s_diff);
         assert!(s_typo > 0.7);
+    }
+
+    #[test]
+    fn rejects_excessive_dash_segment_repeat() {
+        let overflow_mpd = concat!(
+            "<MPD><Period><AdaptationSet><Representation>",
+            "<BaseURL>https://cdn.example.com/track/</BaseURL>",
+            "<SegmentTemplate initialization=\"init.mp4\" media=\"seg_$Number$.mp4\">",
+            "<SegmentTimeline><S d=\"1000\" r=\"999999999999999999999\"/></SegmentTimeline>",
+            "</SegmentTemplate></Representation></AdaptationSet></Period></MPD>"
+        );
+        assert!(extract_dash_segment_urls(overflow_mpd).is_err());
+
+        let huge_mpd = concat!(
+            "<MPD><Period><AdaptationSet><Representation>",
+            "<BaseURL>https://cdn.example.com/track/</BaseURL>",
+            "<SegmentTemplate initialization=\"init.mp4\" media=\"seg_$Number$.mp4\">",
+            "<SegmentTimeline><S d=\"1000\" r=\"100000\"/></SegmentTimeline>",
+            "</SegmentTemplate></Representation></AdaptationSet></Period></MPD>"
+        );
+        assert!(extract_dash_segment_urls(huge_mpd).is_err());
     }
 }

@@ -86,11 +86,19 @@ pub fn parse_srt_timestamp_ms(raw: &str) -> Option<i64> {
         _ => return None,
     };
     let mut frac_digits: String = frac.chars().take(3).collect();
+    if !frac_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     while frac_digits.len() < 3 {
         frac_digits.push('0');
     }
     let ms: i64 = frac_digits.parse().ok()?;
-    Some(((hours * 3600 + mins * 60 + secs) * 1000) + ms)
+    hours
+        .checked_mul(3600)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)?
+        .checked_mul(1000)?
+        .checked_add(ms)
 }
 
 fn strip_inline_markup(line: &str) -> String {
@@ -149,8 +157,8 @@ pub fn lrc_to_srt(lrc: &str, default_tail_ms: i64) -> String {
     for (idx, (start_ms, text)) in timed.iter().enumerate() {
         let end_ms = timed
             .get(idx + 1)
-            .map(|(next_ms, _)| (*next_ms).max(*start_ms + 250))
-            .unwrap_or(*start_ms + tail);
+            .map(|(next_ms, _)| (*next_ms).max(start_ms.saturating_add(250)))
+            .unwrap_or_else(|| start_ms.saturating_add(tail));
         let _ = writeln!(
             out,
             "{}\n{} --> {}\n{}\n",
@@ -171,13 +179,21 @@ fn parse_lrc_tag_ms(tag: &str) -> Option<i64> {
         .or_else(|| rest.split_once(':'))
         .unwrap_or((rest, "0"));
     let secs: i64 = secs_s.parse().ok()?;
-    let ms = match frac_s.len() {
-        0 => 0,
-        1 => frac_s.parse::<i64>().ok()? * 100,
-        2 => frac_s.parse::<i64>().ok()? * 10,
-        _ => frac_s[..3].parse::<i64>().ok()?,
+    let ms = if frac_s.is_empty() {
+        0
+    } else if !frac_s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    } else {
+        match frac_s.len() {
+            1 => frac_s.parse::<i64>().ok()?.checked_mul(100)?,
+            2 => frac_s.parse::<i64>().ok()?.checked_mul(10)?,
+            _ => frac_s[..3].parse::<i64>().ok()?,
+        }
     };
-    Some((mins * 60 + secs) * 1000 + ms)
+    mins.checked_mul(60)?
+        .checked_add(secs)?
+        .checked_mul(1000)?
+        .checked_add(ms)
 }
 
 fn strip_angle_word_timings(body: &str) -> String {
@@ -350,5 +366,13 @@ mod tests {
         let mut ends = [1.2, 1.1, 1.4];
         stabilize_word_timings(&mut starts, &mut ends);
         assert!(starts[0] <= ends[0] && ends[0] <= starts[1] && starts[1] <= ends[1]);
+    }
+
+    #[test]
+    fn rejects_non_ascii_and_overflowing_timestamps() {
+        assert_eq!(parse_lrc_tag_ms("00:01.ééé"), None);
+        assert_eq!(parse_lrc_tag_ms("99999999999999999999:00.00"), None);
+        assert!(lrc_to_srt("[00:01.ééé]hello\n", 1000).is_empty());
+        assert!(lrc_to_srt("[99999999999999999999:00.00]hello\n", 1000).is_empty());
     }
 }

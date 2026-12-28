@@ -58,6 +58,7 @@ pub struct CacheStore {
 impl CacheStore {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, CacheError> {
         let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let store = Self { conn };
@@ -126,34 +127,50 @@ impl CacheStore {
         let tx = self.conn.transaction()?;
         let mut report = MergeReport::default();
 
-        for ev in events {
-            let existing: Option<ConnectStatsEvent> = tx
-                .query_row(
-                    "SELECT event_uuid, source_device_id, song_id, timestamp_ms,
-                            play_time_ms, updated_at_ms, title, artist, album,
-                            thumbnail_url, duration_ms, source
-                     FROM stats_events WHERE event_uuid = ?1",
-                    params![ev.event_uuid],
-                    row_to_event,
-                )
-                .optional()?;
+        {
+            let mut select_stmt = tx.prepare_cached(
+                "SELECT event_uuid, source_device_id, song_id, timestamp_ms,
+                        play_time_ms, updated_at_ms, title, artist, album,
+                        thumbnail_url, duration_ms, source
+                 FROM stats_events WHERE event_uuid = ?1",
+            )?;
+            let mut insert_stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO stats_events (
+                    event_uuid, source_device_id, song_id, timestamp_ms,
+                    play_time_ms, updated_at_ms, title, artist, album,
+                    thumbnail_url, duration_ms, source
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                "#,
+            )?;
+            let mut update_stmt = tx.prepare_cached(
+                r#"
+                UPDATE stats_events SET
+                    source_device_id = ?2,
+                    song_id = ?3,
+                    timestamp_ms = ?4,
+                    play_time_ms = ?5,
+                    updated_at_ms = ?6,
+                    title = ?7,
+                    artist = ?8,
+                    album = ?9,
+                    thumbnail_url = ?10,
+                    duration_ms = ?11,
+                    source = ?12
+                WHERE event_uuid = ?1
+                "#,
+            )?;
 
-            let source_str = serde_json::to_value(ev.song_meta.source)?
-                .as_str()
-                .unwrap_or("youtube")
-                .to_string();
+            for ev in events {
+                let existing: Option<ConnectStatsEvent> = select_stmt
+                    .query_row(params![ev.event_uuid], row_to_event)
+                    .optional()?;
 
-            match existing {
-                None => {
-                    tx.execute(
-                        r#"
-                        INSERT INTO stats_events (
-                            event_uuid, source_device_id, song_id, timestamp_ms,
-                            play_time_ms, updated_at_ms, title, artist, album,
-                            thumbnail_url, duration_ms, source
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                        "#,
-                        params![
+                let source_str = track_source_as_str(ev.song_meta.source);
+
+                match existing {
+                    None => {
+                        insert_stmt.execute(params![
                             ev.event_uuid,
                             ev.source_device_id,
                             ev.song_id,
@@ -166,32 +183,15 @@ impl CacheStore {
                             ev.song_meta.thumbnail_url,
                             ev.song_meta.duration_ms,
                             source_str,
-                        ],
-                    )?;
-                    report.accepted_count += 1;
-                }
-                Some(old) => {
-                    // Resolve equal time and playback counters identically on every replica.
-                    let should_update = (ev.updated_at_ms, ev.play_time_ms, ev)
-                        > (old.updated_at_ms, old.play_time_ms, &old);
-                    if should_update {
-                        tx.execute(
-                            r#"
-                            UPDATE stats_events SET
-                                source_device_id = ?2,
-                                song_id = ?3,
-                                timestamp_ms = ?4,
-                                play_time_ms = ?5,
-                                updated_at_ms = ?6,
-                                title = ?7,
-                                artist = ?8,
-                                album = ?9,
-                                thumbnail_url = ?10,
-                                duration_ms = ?11,
-                                source = ?12
-                            WHERE event_uuid = ?1
-                            "#,
-                            params![
+                        ])?;
+                        report.accepted_count += 1;
+                    }
+                    Some(old) => {
+                        // Resolve equal time and playback counters identically on every replica.
+                        let should_update = (ev.updated_at_ms, ev.play_time_ms, ev)
+                            > (old.updated_at_ms, old.play_time_ms, &old);
+                        if should_update {
+                            update_stmt.execute(params![
                                 ev.event_uuid,
                                 ev.source_device_id,
                                 ev.song_id,
@@ -204,11 +204,11 @@ impl CacheStore {
                                 ev.song_meta.thumbnail_url,
                                 ev.song_meta.duration_ms,
                                 source_str,
-                            ],
-                        )?;
-                        report.updated_count += 1;
-                    } else {
-                        report.skipped_count += 1;
+                            ])?;
+                            report.updated_count += 1;
+                        } else {
+                            report.skipped_count += 1;
+                        }
                     }
                 }
             }
@@ -282,10 +282,7 @@ impl CacheStore {
     }
 
     pub fn upsert_cache_object(&self, obj: &CacheObjectRecord) -> Result<(), CacheError> {
-        let source_str = serde_json::to_value(obj.source)?
-            .as_str()
-            .unwrap_or("youtube")
-            .to_string();
+        let source_str = track_source_as_str(obj.source);
         self.conn.execute(
             r#"
             INSERT INTO cache_objects (
@@ -364,8 +361,11 @@ impl CacheStore {
                 }
             }
         }
-        for atid in &evicted {
-            tx.execute("DELETE FROM cache_objects WHERE atid = ?1", params![atid])?;
+        if !evicted.is_empty() {
+            let mut delete_stmt = tx.prepare_cached("DELETE FROM cache_objects WHERE atid = ?1")?;
+            for atid in &evicted {
+                delete_stmt.execute(params![atid])?;
+            }
         }
         tx.commit()?;
         Ok(evicted)
@@ -382,10 +382,43 @@ fn cache_bytes(conn: &Connection) -> rusqlite::Result<u128> {
     Ok(total)
 }
 
+fn track_source_as_str(source: TrackSource) -> &'static str {
+    match source {
+        TrackSource::Youtube => "youtube",
+        TrackSource::Spotify => "spotify",
+        TrackSource::Local => "local",
+        TrackSource::Soundcloud => "soundcloud",
+        TrackSource::Tidal => "tidal",
+        TrackSource::Qobuz => "qobuz",
+        TrackSource::Deezer => "deezer",
+        TrackSource::Jiosaavn => "jiosaavn",
+        TrackSource::Apple => "apple",
+    }
+}
+
+fn track_source_from_str(raw: &str) -> Option<TrackSource> {
+    match raw {
+        "youtube" => Some(TrackSource::Youtube),
+        "spotify" => Some(TrackSource::Spotify),
+        "local" => Some(TrackSource::Local),
+        "soundcloud" => Some(TrackSource::Soundcloud),
+        "tidal" => Some(TrackSource::Tidal),
+        "qobuz" => Some(TrackSource::Qobuz),
+        "deezer" => Some(TrackSource::Deezer),
+        "jiosaavn" => Some(TrackSource::Jiosaavn),
+        "apple" => Some(TrackSource::Apple),
+        _ => None,
+    }
+}
+
 fn read_source(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<TrackSource> {
-    let raw: String = row.get(index)?;
-    serde_json::from_value(serde_json::Value::String(raw)).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(e))
+    let raw = row.get_ref(index)?.as_str()?;
+    track_source_from_str(raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            format!("unknown track source: {raw}").into(),
+        )
     })
 }
 

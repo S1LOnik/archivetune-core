@@ -3,6 +3,7 @@
 // GPL-3.0 License | Contributors: see git history
 // Do not remove or alter this notice. - Per GPL-3.0 Section 4 & Section 5
 
+use crate::ttml_parser::unescape_xml;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -26,19 +27,11 @@ static ENHANCED_LRC_WORD_TOKEN_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(<\d{1,3}:\d{2}(?:[.:]\d{2,3})?>)([^<]*)").unwrap());
 static INLINE_MILLISECONDS_TIME_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<\d{1,8}(?:,\d{1,8})?>").unwrap());
-static YRC_LINE_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[(\d{1,8}),\d{1,8}\](.*)$").unwrap());
-static YRC_WORD_TIME_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\(\d{1,8},\d{1,8}(?:,\d{1,8})?\)").unwrap());
-static YRC_WORD_TOKEN_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(.*?)\((\d{1,8}),(\d{1,8})(?:,\d{1,8})?\)").unwrap());
-static QRC_TRANSLATION_LINE_REGEX: LazyLock<Regex> =
+static BRACKET_MS_LINE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[(\d{1,8}),(\d{1,8})\](.*)$").unwrap());
-static QRC_WORD_TIMING_DETECT_REGEX: LazyLock<Regex> =
+static PAREN_WORD_TIME_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(\d{1,8},\d{1,8}(?:,\d{1,8})?\)").unwrap());
-static QRC_LINE_TIMING_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[(\d{1,8}),(\d{1,8})\](.*)$").unwrap());
-static QRC_WORD_TIMING_REGEX: LazyLock<Regex> =
+static PAREN_WORD_TOKEN_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(.*?)\((\d{1,8}),(\d{1,8})(?:,\d{1,8})?\)").unwrap());
 static QRC_METADATA_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[([A-Za-z]+):(.*)\]$").unwrap());
@@ -162,20 +155,10 @@ fn is_escaped_ttml(lyrics: &str) -> bool {
         || (trimmed.contains("http://www.w3.org/ns/ttml") && trimmed.contains("&lt;"))
 }
 
-fn unescape_xml(value: &str) -> String {
-    value
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
 pub fn clean_inline_word_timing_text(text: &str) -> String {
     let s1 = ENHANCED_LRC_WORD_TIME_REGEX.replace_all(text, "");
     let s2 = INLINE_MILLISECONDS_TIME_REGEX.replace_all(&s1, "");
-    let s3 = YRC_WORD_TIME_REGEX.replace_all(&s2, "");
+    let s3 = PAREN_WORD_TIME_REGEX.replace_all(&s2, "");
     let s4 = WHITESPACE_REGEX.replace_all(&s3, " ");
     trim_whitespace_and_nbsp(&s4).to_string()
 }
@@ -186,9 +169,9 @@ pub fn is_qrc(content: &str) -> bool {
         return true;
     }
     content.lines().any(|line| {
-        if let Some(caps) = QRC_LINE_TIMING_REGEX.captures(line.trim()) {
+        if let Some(caps) = BRACKET_MS_LINE_REGEX.captures(line.trim()) {
             caps.get(3)
-                .is_some_and(|trailing| QRC_WORD_TIMING_DETECT_REGEX.is_match(trailing.as_str()))
+                .is_some_and(|trailing| PAREN_WORD_TIME_REGEX.is_match(trailing.as_str()))
         } else {
             false
         }
@@ -198,9 +181,9 @@ pub fn is_qrc(content: &str) -> bool {
 pub fn has_word_timings(content: &str) -> bool {
     let extracted = extract_qrc_lyric_content(content);
     extracted.lines().any(|line| {
-        if let Some(caps) = QRC_LINE_TIMING_REGEX.captures(line.trim()) {
+        if let Some(caps) = BRACKET_MS_LINE_REGEX.captures(line.trim()) {
             caps.get(3)
-                .is_some_and(|trailing| QRC_WORD_TIMING_REGEX.is_match(trailing.as_str()))
+                .is_some_and(|trailing| PAREN_WORD_TOKEN_REGEX.is_match(trailing.as_str()))
         } else {
             false
         }
@@ -214,7 +197,7 @@ pub fn is_line_synced_lrc(lyrics: &str) -> bool {
     }
     lyrics.lines().any(|line| {
         let trimmed = line.trim();
-        LINE_REGEX.is_match(trimmed) || YRC_LINE_REGEX.is_match(trimmed)
+        LINE_REGEX.is_match(trimmed) || BRACKET_MS_LINE_REGEX.is_match(trimmed)
     })
 }
 
@@ -292,10 +275,10 @@ pub fn extract_enhanced_lrc_word_timestamps(raw_text: &str) -> Option<Vec<Parsed
 }
 
 pub fn extract_yrc_word_timestamps(raw_text: &str) -> Option<Vec<ParsedWordTimestamp>> {
-    if !YRC_WORD_TIME_REGEX.is_match(raw_text) {
+    if !PAREN_WORD_TIME_REGEX.is_match(raw_text) {
         return None;
     }
-    let tokens: Vec<_> = YRC_WORD_TOKEN_REGEX.captures_iter(raw_text).collect();
+    let tokens: Vec<_> = PAREN_WORD_TOKEN_REGEX.captures_iter(raw_text).collect();
     if tokens.is_empty() {
         return None;
     }
@@ -407,9 +390,9 @@ pub fn parse_milliseconds_synced_line(line: &str) -> Option<Vec<ParsedLyricsEntr
     if trimmed.is_empty() {
         return None;
     }
-    let caps = YRC_LINE_REGEX.captures(trimmed)?;
+    let caps = BRACKET_MS_LINE_REGEX.captures(trimmed)?;
     let time: i64 = caps.get(1)?.as_str().parse().ok()?;
-    let raw_text = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+    let raw_text = caps.get(3).map(|m| m.as_str()).unwrap_or("");
     let text = clean_inline_word_timing_text(raw_text);
 
     Some(vec![ParsedLyricsEntry {
@@ -489,11 +472,11 @@ pub fn extract_qrc_translations(lyrics: &str) -> HashMap<i64, String> {
 
     for line in lyrics.lines() {
         let trimmed = line.trim();
-        if let Some(caps) = QRC_TRANSLATION_LINE_REGEX.captures(trimmed) {
+        if let Some(caps) = BRACKET_MS_LINE_REGEX.captures(trimmed) {
             let start_ms_opt = caps.get(1).and_then(|m| m.as_str().parse::<i64>().ok());
             if let Some(start_ms) = start_ms_opt {
                 let content = caps.get(3).map(|m| m.as_str()).unwrap_or("");
-                if QRC_WORD_TIMING_DETECT_REGEX.is_match(content) {
+                if PAREN_WORD_TIME_REGEX.is_match(content) {
                     word_timed_starts.insert(start_ms);
                 } else if !content.trim().is_empty() {
                     translation_candidates.push((start_ms, content.trim().to_string()));
@@ -552,7 +535,7 @@ pub fn parse_qrc(content: &str) -> Vec<ParsedLyricsEntry> {
             continue;
         }
 
-        let caps = match QRC_LINE_TIMING_REGEX.captures(trimmed) {
+        let caps = match BRACKET_MS_LINE_REGEX.captures(trimmed) {
             Some(c) => c,
             None => continue,
         };
@@ -568,7 +551,7 @@ pub fn parse_qrc(content: &str) -> Vec<ParsedLyricsEntry> {
         let trailing = caps.get(3).map(|m| m.as_str()).unwrap_or("");
 
         let mut timed_words = Vec::new();
-        for w_cap in QRC_WORD_TIMING_REGEX.captures_iter(trailing) {
+        for w_cap in PAREN_WORD_TOKEN_REGEX.captures_iter(trailing) {
             let w_text = w_cap.get(1).map(|m| m.as_str()).unwrap_or("");
             if w_text.is_empty() {
                 continue;
@@ -1070,5 +1053,14 @@ mod tests {
         assert!(json.contains(r#""agent":"v1""#));
         assert!(json.contains(r#""providerTranslationText":"Привет""#));
         assert!(json.contains(r#""words":[{"text":"Hello ","#));
+    }
+
+    #[test]
+    fn parses_xml_wrapped_qrc_with_numeric_newline_entities() {
+        let qrc_xml = r#"<QrcInfos><Lyric_1 LyricType="1" LyricContent="[0,1000]Hello(0,500) world(500,500)&#10;[1000,1000]Second(1000,500) line(1500,500)"/></QrcInfos>"#;
+        let entries = parse_qrc(qrc_xml);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "Hello world");
+        assert_eq!(entries[1].text, "Second line");
     }
 }

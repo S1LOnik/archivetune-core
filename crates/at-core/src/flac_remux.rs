@@ -1738,14 +1738,22 @@ fn extract_flac_from_fmp4(bytes: &[u8]) -> Result<ExtractedFmp4Flac<'_>, RemuxEr
         )
     })?;
 
+    const MAX_MP4_FLAC_SAMPLES: usize = 500_000;
     let mdat_ranges: Vec<_> = top_boxes
         .iter()
         .filter(|bx| &bx.box_type == b"mdat" && !bx.payload.is_empty())
         .map(|bx| (bx.payload_offset, bx.payload_offset + bx.payload.len()))
         .collect();
+    let total_mdat_bytes: usize = mdat_ranges
+        .iter()
+        .fold(0usize, |acc, &(s, e)| acc.saturating_add(e - s));
     let mut frames = Vec::new();
     let mut used = std::collections::BTreeMap::new();
+    let mut emitted_samples = 0usize;
     let mut push_sample = |offset: usize, size: u32| -> Result<usize, RemuxError> {
+        if frames.len() >= MAX_MP4_FLAC_SAMPLES || frames.len() >= total_mdat_bytes {
+            return Err(corrupt("MP4 FLAC sample count exceeds limit"));
+        }
         let end = offset
             .checked_add(size as usize)
             .ok_or_else(|| corrupt("MP4 sample offset overflow"))?;
@@ -1839,7 +1847,9 @@ fn extract_flac_from_fmp4(bytes: &[u8]) -> Result<ExtractedFmp4Flac<'_>, RemuxEr
                     }
                     .ok_or_else(|| corrupt("Invalid trun data offset"))?;
 
-                    if run.count > bytes.len().saturating_sub(offset) {
+                    if run.count > bytes.len().saturating_sub(offset)
+                        || run.count > MAX_MP4_FLAC_SAMPLES.saturating_sub(emitted_samples)
+                    {
                         return Err(corrupt("MP4 sample count exceeds remaining bytes"));
                     }
                     for index in 0..run.count {
@@ -1847,6 +1857,7 @@ fn extract_flac_from_fmp4(bytes: &[u8]) -> Result<ExtractedFmp4Flac<'_>, RemuxEr
                             .sample_size(index)
                             .ok_or_else(|| corrupt("Truncated trun sample size"))?;
                         offset = push_sample(offset, size)?;
+                        emitted_samples += 1;
                     }
                     run_end = Some(offset);
                 }
@@ -1854,6 +1865,11 @@ fn extract_flac_from_fmp4(bytes: &[u8]) -> Result<ExtractedFmp4Flac<'_>, RemuxEr
             }
         }
     } else if let Some(tables) = trk.non_frag {
+        if tables.sample_sizes.count > total_mdat_bytes
+            || tables.sample_sizes.count > MAX_MP4_FLAC_SAMPLES
+        {
+            return Err(corrupt("MP4 sample count exceeds limit"));
+        }
         let mut sample_index = 0;
         let mut entries = tables.stsc.iter().copied().peekable();
         let mut samples_per_chunk = 1;
@@ -1863,6 +1879,10 @@ fn extract_flac_from_fmp4(bytes: &[u8]) -> Result<ExtractedFmp4Flac<'_>, RemuxEr
             {
                 samples_per_chunk = count;
                 entries.next();
+            }
+            if (samples_per_chunk as usize) > tables.sample_sizes.count.saturating_sub(sample_index)
+            {
+                return Err(corrupt("MP4 chunk table declares too many samples"));
             }
             let mut offset =
                 usize::try_from(offset).map_err(|_| corrupt("MP4 chunk offset overflow"))?;

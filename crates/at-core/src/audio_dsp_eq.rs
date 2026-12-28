@@ -55,7 +55,14 @@ impl Default for BiquadCoeffs {
 
 impl BiquadCoeffs {
     pub fn design(kind: BiquadKind, sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
-        if sample_rate <= 0.0 || freq_hz <= 0.0 || q <= 0.0 {
+        if !sample_rate.is_finite()
+            || !freq_hz.is_finite()
+            || !q.is_finite()
+            || !gain_db.is_finite()
+            || sample_rate <= 0.0
+            || freq_hz <= 0.0
+            || q <= 0.0
+        {
             return Self::default();
         }
         let nyquist = sample_rate * 0.49;
@@ -177,10 +184,18 @@ struct BiquadChannelState {
 impl BiquadChannelState {
     #[inline]
     fn step(&mut self, input: f32, c: BiquadCoeffs) -> f32 {
-        let out = c.b0 * input + self.z1;
-        self.z1 = c.b1 * input - c.a1 * out + self.z2;
-        self.z2 = c.b2 * input - c.a2 * out;
-        if out.is_finite() { out } else { 0.0 }
+        let x = if input.is_finite() { input } else { 0.0 };
+        let out = c.b0 * x + self.z1;
+        let next_z1 = c.b1 * x - c.a1 * out + self.z2;
+        let next_z2 = c.b2 * x - c.a2 * out;
+        if out.is_finite() && next_z1.is_finite() && next_z2.is_finite() {
+            self.z1 = next_z1;
+            self.z2 = next_z2;
+            out
+        } else {
+            self.reset();
+            0.0
+        }
     }
 
     fn reset(&mut self) {
@@ -253,7 +268,12 @@ impl ParametricEqBank {
     }
 
     pub fn set_preamp_db(&mut self, preamp_db: f32) {
-        let clamped = preamp_db.clamp(-24.0, 24.0);
+        let safe = if preamp_db.is_finite() {
+            preamp_db
+        } else {
+            0.0
+        };
+        let clamped = safe.clamp(-24.0, 24.0);
         self.preamp_linear = 10.0_f32.powf(clamped / 20.0);
     }
 
@@ -266,6 +286,9 @@ impl ParametricEqBank {
         gain_db: f64,
         enabled: bool,
     ) -> bool {
+        if !freq_hz.is_finite() || !q.is_finite() || !gain_db.is_finite() {
+            return false;
+        }
         let Some(band) = self.bands.get_mut(index) else {
             return false;
         };
@@ -443,7 +466,13 @@ pub fn estimate_integrated_lufs(interleaved: &[f32], sample_rate: i32, channels:
     let block_frames = ((sr * 0.4).round() as usize).max(1);
     let hop_frames = (block_frames / 4).max(1);
 
-    let mut filtered_squares = Vec::with_capacity(interleaved.len() / channels);
+    let mut ring = vec![0.0f64; block_frames];
+    let mut ring_pos = 0usize;
+    let mut seen_frames = 0usize;
+    let mut win_sum = 0.0f64;
+    let mut next_eval_frame = block_frames;
+    let mut block_powers = Vec::new();
+
     for frame in interleaved.chunks_exact(channels) {
         let mut energy = 0.0f64;
         for ch in 0..active_ch {
@@ -451,40 +480,39 @@ pub fn estimate_integrated_lufs(interleaved: &[f32], sample_rate: i32, channels:
             let y2 = s2[ch].step(y1, hpf) as f64;
             energy += y2 * y2;
         }
-        filtered_squares.push(energy);
+        if seen_frames < block_frames {
+            ring[ring_pos] = energy;
+            win_sum += energy;
+        } else {
+            win_sum += energy - ring[ring_pos];
+            ring[ring_pos] = energy;
+        }
+        ring_pos += 1;
+        if ring_pos == block_frames {
+            ring_pos = 0;
+        }
+        seen_frames += 1;
+
+        if seen_frames == next_eval_frame {
+            let z = (win_sum / (block_frames as f64)).max(0.0);
+            let l_j = if z > 1e-12 {
+                -0.691 + 10.0 * z.log10()
+            } else {
+                -70.0
+            };
+            if l_j > -70.0 {
+                block_powers.push(z);
+            }
+            next_eval_frame += hop_frames;
+        }
     }
 
-    if filtered_squares.len() < block_frames {
-        let mean: f64 =
-            filtered_squares.iter().sum::<f64>() / (filtered_squares.len().max(1) as f64);
+    if seen_frames < block_frames {
+        let mean = (win_sum / (seen_frames.max(1) as f64)).max(0.0);
         if mean <= 1e-12 {
             return -70.0;
         }
         return -0.691 + 10.0 * mean.log10();
-    }
-
-    let mut block_powers = Vec::new();
-    let mut win_sum: f64 = filtered_squares[..block_frames].iter().sum();
-    let mut pos = 0usize;
-    loop {
-        let z = win_sum / (block_frames as f64);
-        let l_j = if z > 1e-12 {
-            -0.691 + 10.0 * z.log10()
-        } else {
-            -70.0
-        };
-        if l_j > -70.0 {
-            block_powers.push(z);
-        }
-        let next_pos = pos + hop_frames;
-        if next_pos + block_frames > filtered_squares.len() {
-            break;
-        }
-        for i in pos..next_pos {
-            win_sum -= filtered_squares[i];
-            win_sum += filtered_squares[i + block_frames];
-        }
-        pos = next_pos;
     }
 
     if block_powers.is_empty() {
@@ -558,5 +586,26 @@ mod tests {
         let l_loud = estimate_integrated_lufs(&tone_loud, 48_000, 1);
         let l_quiet = estimate_integrated_lufs(&tone_quiet, 48_000, 1);
         assert!((l_loud - l_quiet - 12.04).abs() < 0.5);
+    }
+
+    #[test]
+    fn eq_recovers_from_non_finite_samples_and_rejects_nan_params() {
+        let mut eq = ParametricEqBank::new(48_000, 1, 2).expect("eq init");
+        assert!(!eq.set_band(0, BiquadKind::Peaking, f64::NAN, 1.0, 3.0, true));
+        assert!(!eq.set_band(0, BiquadKind::Peaking, 1000.0, f64::INFINITY, 3.0, true));
+        assert!(!eq.set_band(0, BiquadKind::Peaking, 1000.0, 1.0, f64::NEG_INFINITY, true));
+        assert!(eq.set_band(0, BiquadKind::Peaking, 1000.0, 1.0, 6.0, true));
+        eq.set_preamp_db(f32::NAN);
+
+        let mut buf = [
+            0.2_f32,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.2,
+            0.1,
+        ];
+        assert!(eq.process_f32_in_place(&mut buf));
+        assert!(buf.iter().all(|s| s.is_finite()));
     }
 }

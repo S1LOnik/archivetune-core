@@ -55,15 +55,16 @@ pub fn unescape_xml(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let entity = &after[..semi];
-            if semi <= 12
-                && let Some(ch) = decode_entity(entity)
-            {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
-            }
+        let search_limit = after.len().min(13);
+        if let Some(semi) = after.as_bytes()[..search_limit]
+            .iter()
+            .position(|&b| b == b';')
+            && semi <= 12
+            && let Some(ch) = decode_entity(&after[..semi])
+        {
+            out.push(ch);
+            rest = &after[semi + 1..];
+            continue;
         }
         out.push('&');
         rest = after;
@@ -115,7 +116,7 @@ fn parse_ttml_time(raw: &str, ctx: &TimeContext) -> Option<f64> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.contains(':') {
+    let parsed = if trimmed.contains(':') {
         let parts: Vec<&str> = trimmed.split(':').collect();
         match parts.as_slice() {
             [h, m, s] => {
@@ -155,7 +156,8 @@ fn parse_ttml_time(raw: &str, ctx: &TimeContext) -> Option<f64> {
         val.trim().parse::<f64>().ok().map(|v| v / rate)
     } else {
         trimmed.parse::<f64>().ok()
-    }
+    };
+    parsed.filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 #[derive(Debug, Clone)]
@@ -970,5 +972,19 @@ mod tests {
     fn blocks_xxe_doctype() {
         let evil = "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><tt/>";
         assert!(parse_ttml(evil).is_empty());
+    }
+
+    #[test]
+    fn rejects_non_finite_negative_times_and_handles_many_ampersands() {
+        let ctx = TimeContext {
+            tick_rate: 1000.0,
+            frame_rate: 30.0,
+        };
+        assert_eq!(parse_ttml_time("-1s", &ctx), None);
+        assert_eq!(parse_ttml_time("NaNs", &ctx), None);
+        assert_eq!(parse_ttml_time("infs", &ctx), None);
+
+        let raw = "&".repeat(5_000);
+        assert_eq!(unescape_xml(&raw), raw);
     }
 }

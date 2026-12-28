@@ -205,3 +205,52 @@ fn failed_batch_restores_existing_event_and_allows_retry() {
         .unwrap();
     assert_eq!(store.events_since(0, 10).unwrap(), [update]);
 }
+
+#[test]
+fn all_track_sources_round_trip_through_stats_and_cache_objects() {
+    let sources = [
+        TrackSource::Youtube,
+        TrackSource::Spotify,
+        TrackSource::Local,
+        TrackSource::Soundcloud,
+        TrackSource::Tidal,
+        TrackSource::Qobuz,
+        TrackSource::Deezer,
+        TrackSource::Jiosaavn,
+        TrackSource::Apple,
+    ];
+    let mut store = CacheStore::open_in_memory().unwrap();
+    let events: Vec<ConnectStatsEvent> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, source)| {
+            let mut ev = make_event(&format!("src-{i}"), 1_000, 100 + i as u64, "dev-1");
+            ev.song_meta.source = *source;
+            ev
+        })
+        .collect();
+    let summary = store.merge_stats_events(&events).unwrap();
+    assert_eq!(summary.accepted_count, sources.len() as u32);
+    let loaded = store.events_since(0, 20).unwrap();
+    assert_eq!(loaded.len(), sources.len());
+    for source in sources {
+        assert!(loaded.iter().any(|ev| ev.song_meta.source == source));
+        let atid = format!("atid-{source:?}");
+        store
+            .upsert_cache_object(&CacheObjectRecord {
+                atid: atid.clone(),
+                track_id: "track".into(),
+                source,
+                mime_type: "audio/flac".into(),
+                size_bytes: 128,
+                sha256: "00".into(),
+                local_path: "/tmp/t.flac".into(),
+                created_at_ms: 1,
+                last_accessed_at_ms: 1,
+                pinned: false,
+            })
+            .unwrap();
+        let rec = store.get_cache_object(&atid).unwrap().unwrap();
+        assert_eq!(rec.source, source);
+    }
+}

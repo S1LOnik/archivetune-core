@@ -181,10 +181,10 @@ impl QueueCrdt {
 
     /// Idempotently applies an operation. Returns `true` if the operation was new.
     pub fn apply(&mut self, op: QueueOp) -> bool {
-        let op_id = op.op_id().clone();
-        if self.ops.contains_key(&op_id) {
+        if self.ops.contains_key(op.op_id()) {
             return false;
         }
+        let op_id = op.op_id().clone();
         let stamp = op_id.lamport;
         self.ops.insert(op_id, op);
         // Keep the upper half of the clock for sequential increments. Buffer
@@ -221,9 +221,9 @@ impl QueueCrdt {
 
     /// Materializes the current queue deterministically in total `OpId` order.
     pub fn materialize(&self) -> Vec<QueueItem> {
-        let mut order: Vec<String> = Vec::new();
-        let mut tracks: HashMap<String, ConnectTrack> = HashMap::new();
-        let mut removed: HashSet<String> = HashSet::new();
+        let mut order: Vec<&str> = Vec::new();
+        let mut tracks: HashMap<&str, &ConnectTrack> = HashMap::new();
+        let mut removed: HashSet<&str> = HashSet::new();
 
         for op in self.ops.values() {
             if op.op_id().lamport > self.lamport {
@@ -236,10 +236,11 @@ impl QueueCrdt {
                     track,
                     ..
                 } => {
-                    tracks.insert(item_id.clone(), track.clone());
-                    removed.remove(item_id);
-                    order.retain(|id| id != item_id);
-                    insert_after(&mut order, item_id.clone(), after_item_id.as_deref());
+                    let id = item_id.as_str();
+                    tracks.insert(id, track);
+                    removed.remove(id);
+                    order.retain(|existing| *existing != id);
+                    insert_after(&mut order, id, after_item_id.as_deref());
                 }
                 QueueOp::Move {
                     item_id,
@@ -249,14 +250,16 @@ impl QueueCrdt {
                     if after_item_id.as_ref() == Some(item_id) {
                         continue;
                     }
-                    if tracks.contains_key(item_id) && !removed.contains(item_id) {
-                        order.retain(|id| id != item_id);
-                        insert_after(&mut order, item_id.clone(), after_item_id.as_deref());
+                    let id = item_id.as_str();
+                    if tracks.contains_key(id) && !removed.contains(id) {
+                        order.retain(|existing| *existing != id);
+                        insert_after(&mut order, id, after_item_id.as_deref());
                     }
                 }
                 QueueOp::Remove { item_id, .. } => {
-                    removed.insert(item_id.clone());
-                    order.retain(|id| id != item_id);
+                    let id = item_id.as_str();
+                    removed.insert(id);
+                    order.retain(|existing| *existing != id);
                 }
             }
         }
@@ -264,19 +267,20 @@ impl QueueCrdt {
         order
             .into_iter()
             .filter_map(|id| {
-                tracks
-                    .remove(&id)
-                    .map(|track| QueueItem { item_id: id, track })
+                tracks.remove(id).map(|track| QueueItem {
+                    item_id: id.to_owned(),
+                    track: track.clone(),
+                })
             })
             .collect()
     }
 }
 
-fn insert_after(order: &mut Vec<String>, item_id: String, after_item_id: Option<&str>) {
+fn insert_after<'a>(order: &mut Vec<&'a str>, item_id: &'a str, after_item_id: Option<&str>) {
     match after_item_id {
         None => order.insert(0, item_id),
         Some(anchor) => {
-            if let Some(pos) = order.iter().position(|id| id == anchor) {
+            if let Some(pos) = order.iter().position(|&id| id == anchor) {
                 order.insert(pos + 1, item_id);
             } else {
                 order.push(item_id);

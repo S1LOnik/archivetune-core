@@ -29,11 +29,11 @@ impl ByteRangeChunk {
 /// Parses an HTTP `Content-Range` header (e.g. `"bytes 0-524287/4194304"` or `"bytes 0-99/*"`).
 pub fn parse_content_range(header: &str) -> Option<ContentRangeMeta> {
     let trimmed = header.trim();
-    let (unit, rest) = trimmed.split_once(' ')?;
+    let (unit, rest) = trimmed.split_once(char::is_whitespace)?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    let (range_part, total_part) = rest.split_once('/')?;
+    let (range_part, total_part) = rest.trim_start().split_once('/')?;
     let (start_str, end_str) = range_part.split_once('-')?;
     let start: u64 = start_str.trim().parse().ok()?;
     let end: u64 = end_str.trim().parse().ok()?;
@@ -198,5 +198,17 @@ mod tests {
         let evicted = select_cache_evictions(&sizes, &accessed, &pinned, 600);
         // idx 3 is pinned; idx 1 (ts=50, 400B -> 1000 left), idx 0 (ts=100, 500B -> 500 left)
         assert_eq!(evicted, vec![1, 0]);
+    }
+
+    #[test]
+    fn parse_content_range_handles_flexible_whitespace_and_rejects_invalid() {
+        let tabbed = parse_content_range("bytes\t  10-20/100").unwrap();
+        assert_eq!(tabbed.start, 10);
+        assert_eq!(tabbed.end, 20);
+        assert_eq!(tabbed.total_len, Some(100));
+
+        assert!(parse_content_range("bytes 20-10/100").is_none());
+        assert!(parse_content_range("items 0-5/10").is_none());
+        assert!(parse_content_range("bytes 0-5").is_none());
     }
 }

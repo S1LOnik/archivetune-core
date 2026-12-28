@@ -15,6 +15,8 @@ pub struct AudioEnvelopeReport {
     pub stereo_correlation: f32,
 }
 
+const MAX_WAVEFORM_BUCKETS: usize = 1 << 20;
+
 /// Computes normalized waveform amplitude bars (`0.0..=1.0`) from interleaved `i16` PCM
 /// across `bucket_count` visual bars for player seekbar / scrub preview rendering.
 pub fn compute_waveform_peaks_i16(
@@ -29,10 +31,14 @@ pub fn compute_waveform_peaks_i16(
     if total_frames == 0 {
         return Vec::new();
     }
+    let bucket_count = bucket_count.min(MAX_WAVEFORM_BUCKETS);
     let mut peaks = vec![0.0f32; bucket_count];
     for (bucket_idx, out_peak) in peaks.iter_mut().enumerate() {
-        let start_frame = (bucket_idx * total_frames) / bucket_count;
-        let end_frame = (((bucket_idx + 1) * total_frames) / bucket_count).max(start_frame + 1);
+        let start_frame =
+            ((bucket_idx as u128 * total_frames as u128) / bucket_count as u128) as usize;
+        let end_frame = ((((bucket_idx as u128 + 1) * total_frames as u128) / bucket_count as u128)
+            as usize)
+            .max(start_frame + 1);
         let clamped_end = end_frame.min(total_frames);
         let mut max_abs = 0i32;
         for f in start_frame..clamped_end {
@@ -63,10 +69,14 @@ pub fn compute_waveform_peaks_f32(
     if total_frames == 0 {
         return Vec::new();
     }
+    let bucket_count = bucket_count.min(MAX_WAVEFORM_BUCKETS);
     let mut peaks = vec![0.0f32; bucket_count];
     for (bucket_idx, out_peak) in peaks.iter_mut().enumerate() {
-        let start_frame = (bucket_idx * total_frames) / bucket_count;
-        let end_frame = (((bucket_idx + 1) * total_frames) / bucket_count).max(start_frame + 1);
+        let start_frame =
+            ((bucket_idx as u128 * total_frames as u128) / bucket_count as u128) as usize;
+        let end_frame = ((((bucket_idx as u128 + 1) * total_frames as u128) / bucket_count as u128)
+            as usize)
+            .max(start_frame + 1);
         let clamped_end = end_frame.min(total_frames);
         let mut max_abs = 0.0f32;
         for f in start_frame..clamped_end {
@@ -92,13 +102,23 @@ pub fn downsample_peaks(source: &[f32], target_buckets: usize) -> Vec<f32> {
     if source.is_empty() || target_buckets == 0 {
         return Vec::new();
     }
+    let target_buckets = target_buckets.min(MAX_WAVEFORM_BUCKETS);
     if source.len() <= target_buckets {
-        return source.iter().map(|v| v.clamp(0.0, 1.0)).collect();
+        return source
+            .iter()
+            .map(|&v| {
+                if v.is_finite() {
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
     }
     let mut out = vec![0.0f32; target_buckets];
     for (idx, peak_ref) in out.iter_mut().enumerate() {
-        let start = (idx * source.len()) / target_buckets;
-        let end = (((idx + 1) * source.len()) / target_buckets)
+        let start = ((idx as u128 * source.len() as u128) / target_buckets as u128) as usize;
+        let end = ((((idx as u128 + 1) * source.len() as u128) / target_buckets as u128) as usize)
             .max(start + 1)
             .min(source.len());
         let mut best = 0.0f32;
@@ -128,7 +148,11 @@ pub fn smooth_and_normalize_peaks(peaks: &mut [f32]) {
     }
     let norm = 1.0 / max_val;
     for v in peaks.iter_mut() {
-        let linear = (*v * norm).clamp(0.0, 1.0);
+        let linear = if v.is_finite() {
+            (*v * norm).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         // Gentle cube-root + linear blend for perceptual balance
         *v = (0.65 * linear + 0.35 * linear.powf(0.65)).clamp(0.0, 1.0);
     }
@@ -229,7 +253,7 @@ pub fn analyze_envelope_f32(
 
 /// Removes slow DC bias from mono/interleaved PCM using a 1st-order DC blocker per channel.
 pub fn remove_dc_offset_in_place(samples: &mut [f32], channels: usize) {
-    if samples.is_empty() || channels == 0 {
+    if samples.is_empty() || channels == 0 || channels > samples.len() {
         return;
     }
     const R: f32 = 0.995;
@@ -286,5 +310,28 @@ mod tests {
         let mut buf = vec![0.4f32; 4096];
         remove_dc_offset_in_place(&mut buf, 1);
         assert!(buf[4095].abs() < 1e-3);
+    }
+
+    #[test]
+    fn sanitizes_non_finite_peaks_and_guards_oversized_channels() {
+        let fast = downsample_peaks(&[f32::NAN, 0.5, f32::INFINITY], 4);
+        assert!(fast.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert_eq!(fast[0], 0.0);
+        assert_eq!(fast[2], 0.0);
+
+        let down = downsample_peaks(&[f32::NAN, 0.25, f32::NEG_INFINITY, 0.75], 2);
+        assert_eq!(down.len(), 2);
+        assert!(down.iter().all(|v| v.is_finite()));
+
+        let mut smoothed = [f32::NAN, 0.5, f32::INFINITY, 1.0];
+        smooth_and_normalize_peaks(&mut smoothed);
+        assert!(smoothed.iter().all(|v| v.is_finite()));
+
+        let mut small = [0.25f32, -0.25];
+        remove_dc_offset_in_place(&mut small, usize::MAX);
+        assert_eq!(small, [0.25, -0.25]);
+
+        let capped = compute_waveform_peaks_f32(&[0.5f32, -0.5], 1, usize::MAX);
+        assert_eq!(capped.len(), MAX_WAVEFORM_BUCKETS);
     }
 }

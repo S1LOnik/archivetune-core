@@ -16,6 +16,15 @@ pub struct DynamicsCompressor {
     envelope_db: f32,
 }
 
+#[inline]
+fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 impl DynamicsCompressor {
     pub fn new(
         sample_rate: i32,
@@ -27,16 +36,16 @@ impl DynamicsCompressor {
         makeup_db: f32,
     ) -> Self {
         let sr = (sample_rate.max(8_000)) as f32;
-        let atk_s = (attack_ms.clamp(0.1, 500.0)) * 0.001;
-        let rel_s = (release_ms.clamp(5.0, 2_000.0)) * 0.001;
+        let atk_s = clamp_finite(attack_ms, 10.0, 0.1, 500.0) * 0.001;
+        let rel_s = clamp_finite(release_ms, 100.0, 5.0, 2_000.0) * 0.001;
         Self {
             sample_rate: sr,
-            threshold_db: threshold_db.clamp(-60.0, 0.0),
-            ratio: ratio.clamp(1.0, 20.0),
-            knee_db: knee_db.clamp(0.0, 24.0),
+            threshold_db: clamp_finite(threshold_db, -18.0, -60.0, 0.0),
+            ratio: clamp_finite(ratio, 4.0, 1.0, 20.0),
+            knee_db: clamp_finite(knee_db, 3.0, 0.0, 24.0),
             attack_coeff: (-1.0 / (atk_s * sr)).exp(),
             release_coeff: (-1.0 / (rel_s * sr)).exp(),
-            makeup_linear: 10.0_f32.powf(makeup_db.clamp(-12.0, 24.0) / 20.0),
+            makeup_linear: 10.0_f32.powf(clamp_finite(makeup_db, 0.0, -12.0, 24.0) / 20.0),
             envelope_db: -96.0,
         }
     }
@@ -92,7 +101,11 @@ impl DynamicsCompressor {
             self.envelope_db = coeff * self.envelope_db + (1.0 - coeff) * level_db;
 
             let gr_db = self.gain_reduction_db(self.envelope_db);
-            let gain = 10.0_f32.powf(-gr_db / 20.0) * self.makeup_linear;
+            let gain = if gr_db == 0.0 {
+                self.makeup_linear
+            } else {
+                10.0_f32.powf(-gr_db / 20.0) * self.makeup_linear
+            };
             for s in frame.iter_mut() {
                 let y = if s.is_finite() { *s * gain } else { 0.0 };
                 *s = y.clamp(-1.0, 1.0);
@@ -136,6 +149,9 @@ impl ReplayGainAccumulator {
         }
         let mean_sq = self.sum_squares / (self.total_samples as f64);
         let approx_lufs = -0.691 + 10.0 * mean_sq.max(1e-12).log10();
+        if !target_lufs.is_finite() {
+            return (0.0, self.max_peak, approx_lufs);
+        }
         let mut gain_db = (target_lufs - approx_lufs).clamp(-18.0, 12.0);
         if self.max_peak > 1e-6 {
             let max_headroom_db = -20.0 * (self.max_peak as f64).log10();
@@ -151,6 +167,9 @@ impl ReplayGainAccumulator {
 pub fn time_stretch_wsola_mono(input: &[f32], sample_rate: i32, tempo: f32) -> Vec<f32> {
     if input.is_empty() || sample_rate <= 0 {
         return Vec::new();
+    }
+    if !tempo.is_finite() || tempo <= 0.0 {
+        return input.to_vec();
     }
     let ratio = tempo.clamp(0.5, 2.0);
     if (ratio - 1.0).abs() < 1e-3 {
@@ -254,5 +273,32 @@ mod tests {
         let (gain_db, peak, _) = acc.finalize(-5.0);
         assert!((peak - 0.95).abs() < 1e-5);
         assert!(gain_db <= 0.5);
+    }
+
+    #[test]
+    fn handles_non_finite_parameters_safely() {
+        let mut comp = DynamicsCompressor::new(
+            48_000,
+            f32::NAN,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        );
+        let mut buf = vec![0.5f32; 128];
+        comp.process_in_place(&mut buf, 1);
+        assert!(buf.iter().all(|v| v.is_finite()));
+
+        let mut acc = ReplayGainAccumulator::default();
+        acc.push_samples(&[0.2f32, -0.2f32]);
+        let (gain_db, peak, lufs) = acc.finalize(f64::NAN);
+        assert_eq!(gain_db, 0.0);
+        assert!(peak.is_finite() && lufs.is_finite());
+
+        let input = vec![0.1f32, 0.2, 0.3, 0.4];
+        assert_eq!(time_stretch_wsola_mono(&input, 48_000, f32::NAN), input);
+        assert_eq!(time_stretch_wsola_mono(&input, 48_000, 0.0), input);
+        assert_eq!(time_stretch_wsola_mono(&input, 48_000, -1.5), input);
     }
 }

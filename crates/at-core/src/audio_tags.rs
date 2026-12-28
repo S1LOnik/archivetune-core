@@ -2031,16 +2031,64 @@ pub fn write_flac_metadata_bytes<'a>(
     Ok(out)
 }
 
-/// Losslessly update metadata blocks of a native `.flac` file on disk in-place and return updated `RichAudioMetadata`.
+/// Losslessly update metadata blocks of a native `.flac` file on disk atomically and return updated `RichAudioMetadata`.
 pub fn write_flac_metadata_file(
     path: &Path,
     spec: &FlacMetadataWriteSpec,
 ) -> Result<RichAudioMetadata, MetadataError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     let original = fs::read(path)
         .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
     let updated = write_flac_metadata_bytes(&original, spec)?;
-    fs::write(path, &updated)
-        .map_err(|e| MetadataError::Io(format!("failed to write {}: {e}", path.display())))?;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("track.flac");
+    let pid = std::process::id();
+
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(MetadataError::Io(format!(
+                    "failed to create temp file {}: {e}",
+                    candidate.display()
+                )));
+            }
+        }
+    };
+
+    let write_res = tmp_file
+        .write_all(&updated)
+        .and_then(|()| tmp_file.sync_all())
+        .and_then(|()| {
+            drop(tmp_file);
+            fs::rename(&tmp_path, path)
+        });
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MetadataError::Io(format!(
+            "failed to atomically write {}: {e}",
+            path.display()
+        )));
+    }
+
     Ok(read_audio_metadata_bytes(&updated, Some("flac")))
 }
 

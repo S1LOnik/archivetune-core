@@ -32,6 +32,9 @@ pub fn parse_m3u_playlist(content: &str) -> Vec<M3uEntry> {
         if let Some(after) = line.strip_prefix('#') {
             let upper = after.to_ascii_uppercase();
             if upper.starts_with("EXTINF:") {
+                pending_artist = None;
+                pending_title = None;
+
                 let spec = &after[7..];
                 let (dur_part, meta_part) = spec.split_once(',').unwrap_or((spec, ""));
                 let dur_num = dur_part
@@ -416,5 +419,20 @@ mod tests {
             .filter(|w| shuf_artists[w[0]] == shuf_artists[w[1]])
             .count();
         assert_eq!(back_to_back, 0);
+    }
+
+    #[test]
+    fn extinf_resets_stale_pending_metadata() {
+        let raw = concat!(
+            "#EXTM3U\n",
+            "#EXTINF:100,Old Artist - Old Title\n",
+            "#EXTINF:200,\n",
+            "/music/next.flac\n"
+        );
+        let entries = parse_m3u_playlist(raw);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].duration_seconds, Some(200));
+        assert_eq!(entries[0].artist, None);
+        assert_eq!(entries[0].title, None);
     }
 }

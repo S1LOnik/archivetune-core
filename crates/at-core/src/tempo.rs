@@ -48,7 +48,10 @@ pub fn estimate_tempo(flux: &[f32], flux_rate: f64) -> Option<TempoEstimate> {
         sum += v as f64;
     }
     let mean = (sum / (compact.len() as f64)) as f32;
-    let centered: Vec<f32> = compact.iter().map(|&v| v - mean).collect();
+    for v in &mut compact {
+        *v -= mean;
+    }
+    let centered = compact;
 
     let mut power = 0.0f64;
     for &v in &centered {
@@ -109,7 +112,7 @@ pub fn estimate_tempo(flux: &[f32], flux_rate: f64) -> Option<TempoEstimate> {
     let mut best_phase = 0usize;
     let mut best_comb = -1.0f64;
 
-    for phase in 0..bar {
+    for phase in 0..bar.min(centered.len()) {
         let mut comb = 0.0f64;
         let mut t = phase;
         while t < centered.len() {

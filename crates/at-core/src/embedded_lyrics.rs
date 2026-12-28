@@ -262,7 +262,11 @@ fn parse_id3_lyrics_breakdown_from_file(bytes: &[u8]) -> Option<EmbeddedLyricsBr
     let mut plain = None;
     while offset < frame_bytes.len() {
         let (id, frame_size, payload_offset) = read_id3_frame(&frame_bytes, offset, major_version)?;
-        if frame_size == 0 || payload_offset + frame_size > frame_bytes.len() {
+        if frame_size == 0
+            || payload_offset
+                .checked_add(frame_size)
+                .is_none_or(|end| end > frame_bytes.len())
+        {
             break;
         }
         let payload = &frame_bytes[payload_offset..payload_offset + frame_size];
@@ -369,7 +373,11 @@ pub fn parse_id3_lyrics(bytes: &[u8], major_version: u8) -> Option<String> {
             None => break,
         };
 
-        if frame_size == 0 || payload_offset + frame_size > bytes.len() {
+        if frame_size == 0
+            || payload_offset
+                .checked_add(frame_size)
+                .is_none_or(|end| end > bytes.len())
+        {
             break;
         }
 
@@ -435,7 +443,7 @@ fn read_id3_frame(
         let size = if major_version == 4 {
             read_synchsafe_int(bytes, offset + 4)? as usize
         } else {
-            read_int(bytes, offset + 4)? as usize
+            read_u32(bytes, offset + 4)? as usize
         };
         Some((id, size, offset + 10))
     }
@@ -481,7 +489,7 @@ fn decode_synchronized_lyrics_frame(bytes: &[u8]) -> Option<String> {
 
         let raw_text = decode_id3_text(&bytes[offset..text_end], encoding);
         offset = text_end + term_len;
-        let timestamp_ms = (read_int(bytes, offset)? as u32) as u64;
+        let timestamp_ms = read_u32(bytes, offset)? as u64;
         offset += 4;
 
         if let Some(text) = raw_text {
@@ -803,16 +811,10 @@ fn decode_utf16_be(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn read_int(bytes: &[u8], offset: usize) -> Option<i32> {
-    if offset + 4 > bytes.len() {
-        return None;
-    }
-    Some(i32::from_be_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ]))
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = bytes.get(offset..end)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_uint24(bytes: &[u8], offset: usize) -> Option<u32> {
@@ -1074,5 +1076,15 @@ mod tests {
             movie = parent;
         }
         assert_eq!(parse_mp4_lyrics(&movie), None);
+    }
+
+    #[test]
+    fn ignores_id3v23_frame_size_with_high_bit_set() {
+        let mut frame = b"USLT".to_vec();
+        frame.extend_from_slice(&0x8000_0001_u32.to_be_bytes());
+        frame.extend_from_slice(&[0x00, 0x00]); // flags
+        frame.extend_from_slice(&[0x03, b'e', b'n', b'g', 0x00]);
+        frame.extend_from_slice(b"should not parse");
+        assert_eq!(parse_id3_lyrics(&frame, 3), None);
     }
 }

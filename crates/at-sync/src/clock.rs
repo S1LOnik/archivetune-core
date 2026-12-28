@@ -24,9 +24,11 @@ struct ClockSnapshot {
     samples: VecDeque<ClockSample>,
 }
 
+const MAX_CLOCK_SAMPLES: usize = 1024;
+
 impl From<ClockSnapshot> for ClockSync {
     fn from(mut snapshot: ClockSnapshot) -> Self {
-        let max_samples = snapshot.max_samples.max(1);
+        let max_samples = snapshot.max_samples.clamp(1, MAX_CLOCK_SAMPLES);
         snapshot
             .samples
             .drain(..snapshot.samples.len().saturating_sub(max_samples));
@@ -46,7 +48,7 @@ impl Default for ClockSync {
 impl ClockSync {
     pub fn new(max_samples: usize) -> Self {
         Self {
-            max_samples: max_samples.max(1),
+            max_samples: max_samples.clamp(1, MAX_CLOCK_SAMPLES),
             samples: VecDeque::new(),
         }
     }
@@ -136,4 +138,14 @@ fn server_clock_saturates() {
     clock.record_ws_pong(0, 100, 0);
     assert_eq!(clock.local_to_server_ms(u64::MAX), u64::MAX);
     assert_eq!(clock.server_to_local_ms(1), 0);
+}
+
+#[test]
+fn clock_snapshot_clamps_max_samples() {
+    let mut clock: ClockSync =
+        serde_json::from_str(&format!(r#"{{"maxSamples":{},"samples":[]}}"#, usize::MAX)).unwrap();
+    for i in 0..1100u64 {
+        clock.record_ws_pong(i, i + 10, i + 2);
+    }
+    assert_eq!(clock.sample_count(), MAX_CLOCK_SAMPLES);
 }
