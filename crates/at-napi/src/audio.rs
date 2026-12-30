@@ -534,6 +534,109 @@ pub fn verify_flac_integrity(path: String) -> Result<FlacIntegrityResult> {
     let res = at_core::verify_flac_integrity(Path::new(&path)).map_err(remux_error)?;
     Ok(res.into())
 }
+
+#[napi(object, object_from_js = false)]
+pub struct CoverArtResult {
+    pub bytes: Buffer,
+    pub mime: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl From<at_core::CoverArtData> for CoverArtResult {
+    fn from(v: at_core::CoverArtData) -> Self {
+        Self {
+            bytes: v.bytes.into(),
+            mime: v.mime,
+            width: v.width,
+            height: v.height,
+        }
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct CoverPaletteResult {
+    pub primary_rgb: Vec<u32>,
+    pub secondary_rgb: Vec<u32>,
+    pub accent_rgb: Vec<u32>,
+    pub on_accent_rgb: Vec<u32>,
+    pub gradient_top_rgb: Vec<u32>,
+    pub gradient_bottom_rgb: Vec<u32>,
+    pub is_dark: bool,
+    pub source_pixels: u32,
+}
+
+impl From<at_core::CoverPalette> for CoverPaletteResult {
+    fn from(v: at_core::CoverPalette) -> Self {
+        let rgb = |c: [u8; 3]| vec![u32::from(c[0]), u32::from(c[1]), u32::from(c[2])];
+        Self {
+            primary_rgb: rgb(v.primary_rgb),
+            secondary_rgb: rgb(v.secondary_rgb),
+            accent_rgb: rgb(v.accent_rgb),
+            on_accent_rgb: rgb(v.on_accent_rgb),
+            gradient_top_rgb: rgb(v.gradient_top_rgb),
+            gradient_bottom_rgb: rgb(v.gradient_bottom_rgb),
+            is_dark: v.is_dark,
+            source_pixels: v.source_pixels,
+        }
+    }
+}
+
+#[napi]
+pub fn read_audio_cover_art(path: String) -> Result<Option<CoverArtResult>> {
+    let cover = at_core::read_artwork_file(Path::new(&path)).map_err(metadata_error)?;
+    Ok(cover.map(Into::into))
+}
+
+#[napi]
+pub fn extract_cover_art_bytes(data: Buffer) -> Option<CoverArtResult> {
+    at_core::extract_cover_art(data.as_ref()).map(Into::into)
+}
+
+#[napi]
+pub fn extract_cover_palette(rgba: Buffer, width: u32, height: u32) -> Option<CoverPaletteResult> {
+    at_core::extract_cover_palette_rgba(rgba.as_ref(), width, height).map(Into::into)
+}
+
+#[napi]
+pub fn parse_lyrics_json(raw_lyrics: String) -> Result<String> {
+    let entries = at_core::parse_lyrics(&raw_lyrics);
+    serde_json::to_string(&entries).map_err(|e| Error::from_reason(e.to_string()))
+}
+
+#[napi]
+pub fn find_current_line_index(
+    line_times: Vec<i64>,
+    line_durations: Vec<i64>,
+    position_ms: i64,
+    lead_ms: i64,
+) -> i32 {
+    at_core::find_current_line_index(&line_times, &line_durations, position_ms, lead_ms)
+}
+
+#[napi]
+pub fn lyrics_focus_state_json(
+    raw_lyrics: String,
+    position_ms: i64,
+    lead_ms: i64,
+) -> Result<String> {
+    let entries = at_core::parse_lyrics(&raw_lyrics);
+    let state = at_core::focus_state_at(&entries, position_ms, lead_ms);
+    serde_json::to_string(&state).map_err(|e| Error::from_reason(e.to_string()))
+}
+
+#[napi]
+pub fn lyrics_focus_state_from_entries_json(
+    entries_json: String,
+    position_ms: i64,
+    lead_ms: i64,
+) -> Result<String> {
+    let entries: Vec<at_core::ParsedLyricsEntry> = serde_json::from_str(&entries_json)
+        .map_err(|e| Error::new(Status::InvalidArg, e.to_string()))?;
+    let state = at_core::focus_state_at(&entries, position_ms, lead_ms);
+    serde_json::to_string(&state).map_err(|e| Error::from_reason(e.to_string()))
+}
+
 fn audit_error(err: at_core::AuditError) -> Error {
     match err {
         at_core::AuditError::InvalidInput(_) => Error::new(Status::InvalidArg, err.to_string()),

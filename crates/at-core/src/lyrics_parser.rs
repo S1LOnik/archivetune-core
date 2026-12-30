@@ -5,6 +5,7 @@
 
 use crate::ttml_parser::unescape_xml;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -79,21 +80,37 @@ static METADATA_PREFIXES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     s
 });
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ParsedWordTimestamp {
     pub text: String,
     pub start_time: f64,
     pub end_time: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ParsedLyricsEntry {
     pub time: i64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<Vec<ParsedWordTimestamp>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_translation_text: Option<String>,
     pub duration_ms: i64,
+}
+
+/// Active focus-mode lyric snapshot at a playback timestamp, including
+/// normalized line progress and per-word sweep progress (`0.0..=1.0`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsFocusState {
+    pub index: i32,
+    pub line: Option<ParsedLyricsEntry>,
+    pub line_progress: f32,
+    pub word_progress: Vec<f32>,
 }
 
 pub fn normalize_lyrics_text(lyrics: &str) -> String {
@@ -799,6 +816,112 @@ pub fn find_current_line_index(
     }
 }
 
+/// Computes the focused lyric line, normalized line progress (`0.0..=1.0`),
+/// and per-word karaoke sweep progress at `position_ms` with optional lookahead `lead_ms`.
+///
+/// Returns `index: -1` and `line: None` when `entries` is empty or `position_ms + lead_ms`
+/// precedes the first lyric line.
+pub fn focus_state_at(
+    entries: &[ParsedLyricsEntry],
+    position_ms: i64,
+    lead_ms: i64,
+) -> LyricsFocusState {
+    let empty_state = LyricsFocusState {
+        index: -1,
+        line: None,
+        line_progress: 0.0,
+        word_progress: Vec::new(),
+    };
+    if entries.is_empty() || position_ms.saturating_add(lead_ms) < entries[0].time {
+        return empty_state;
+    }
+
+    let last_index = entries.len() - 1;
+    let mut low = 0usize;
+    let mut high = last_index;
+    while low <= high {
+        let mid = (low + high) >> 1;
+        let mid_time = entries[mid].time;
+        if mid_time < position_ms {
+            low = mid + 1;
+        } else if mid == 0 {
+            high = 0;
+            break;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    let current_idx = high.min(last_index);
+    let active_idx = if current_idx + 1 > last_index {
+        current_idx
+    } else {
+        let current = &entries[current_idx];
+        let next_idx = current_idx + 1;
+        let next_time = entries[next_idx].time;
+
+        if current.duration_ms > 0 && position_ms < current.time.saturating_add(current.duration_ms)
+        {
+            current_idx
+        } else {
+            let gap_ms = next_time.saturating_sub(current.time);
+            let effective_lead_ms = if gap_ms > 2_000 { 0 } else { lead_ms };
+            if position_ms.saturating_add(effective_lead_ms) >= next_time {
+                next_idx
+            } else {
+                current_idx
+            }
+        }
+    };
+
+    let entry = &entries[active_idx];
+    let effective_duration_ms = if entry.duration_ms > 0 {
+        entry.duration_ms
+    } else if let Some(next) = entries.get(active_idx + 1) {
+        next.time.saturating_sub(entry.time)
+    } else if let Some(last_word) = entry.words.as_ref().and_then(|w| w.last()) {
+        ((last_word.end_time * 1000.0).round() as i64)
+            .saturating_sub(entry.time)
+            .max(0)
+    } else {
+        0
+    };
+
+    let line_progress = if effective_duration_ms > 0 {
+        ((position_ms.saturating_sub(entry.time)) as f64 / effective_duration_ms as f64)
+            .clamp(0.0, 1.0) as f32
+    } else if position_ms >= entry.time {
+        1.0
+    } else {
+        0.0
+    };
+
+    let pos_sec = position_ms as f64 / 1000.0;
+    let word_progress = match &entry.words {
+        Some(words) => words
+            .iter()
+            .map(|w| {
+                let span = w.end_time - w.start_time;
+                if span > 1e-6 {
+                    ((pos_sec - w.start_time) / span).clamp(0.0, 1.0) as f32
+                } else if pos_sec >= w.start_time {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+
+    LyricsFocusState {
+        index: active_idx as i32,
+        line: Some(entry.clone()),
+        line_progress,
+        word_progress,
+    }
+}
+
 pub fn has_true_word_sync(start_times: &[f64], end_times: &[f64]) -> bool {
     if start_times.is_empty() || start_times.len() != end_times.len() {
         return false;
@@ -1062,5 +1185,79 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].text, "Hello world");
         assert_eq!(entries[1].text, "Second line");
+    }
+
+    #[test]
+    fn focus_state_handles_empty_pre_start_lead_progress_and_word_sweep() {
+        // Empty lyrics
+        let empty = focus_state_at(&[], 1_000, 200);
+        assert_eq!(empty.index, -1);
+        assert!(empty.line.is_none());
+        assert_eq!(empty.line_progress, 0.0);
+        assert!(empty.word_progress.is_empty());
+
+        let lrc = "[00:02.00]<00:02.00>One <00:02.50>Two <00:03.00>Three\n[00:02.00]Один Два Три\n[00:03.80]Second line";
+        let entries = parse_lyrics(lrc);
+        assert_eq!(entries.len(), 2);
+
+        // Before first line (even with lead_ms)
+        let pre = focus_state_at(&entries, 1_500, 200);
+        assert_eq!(pre.index, -1);
+        assert!(pre.line.is_none());
+
+        // Within lead_ms of first line
+        let lead_in = focus_state_at(&entries, 1_850, 200);
+        assert_eq!(lead_in.index, 0);
+        assert_eq!(lead_in.line_progress, 0.0);
+        assert_eq!(lead_in.word_progress, vec![0.0, 0.0, 0.0]);
+        assert_eq!(
+            lead_in
+                .line
+                .as_ref()
+                .and_then(|l| l.provider_translation_text.as_deref()),
+            Some("Один Два Три")
+        );
+
+        // Mid-word sweep at 2.25s: word 0 (2.0..2.5) = 0.5, word 1 (2.5..3.0) = 0.0
+        let mid = focus_state_at(&entries, 2_250, 0);
+        assert_eq!(mid.index, 0);
+        assert!(mid.line_progress > 0.0 && mid.line_progress < 0.5);
+        assert!((mid.word_progress[0] - 0.5).abs() < 1e-4);
+        assert_eq!(mid.word_progress[1], 0.0);
+        assert_eq!(mid.word_progress[2], 0.0);
+
+        // Word 0 done, word 1 at 50%, word 2 not started at 2.75s
+        let mid2 = focus_state_at(&entries, 2_750, 0);
+        assert_eq!(mid2.index, 0);
+        assert_eq!(mid2.word_progress[0], 1.0);
+        assert!((mid2.word_progress[1] - 0.5).abs() < 1e-4);
+        assert_eq!(mid2.word_progress[2], 0.0);
+
+        // Early switch via lead_ms into second line (gap 1800ms <= 2000ms)
+        let lead_next = focus_state_at(&entries, 3_650, 250);
+        assert_eq!(lead_next.index, 1);
+        assert_eq!(lead_next.line.as_ref().unwrap().text, "Second line");
+
+        // Last line after its start -> progress 1.0 when duration_ms == 0
+        let last = focus_state_at(&entries, 5_000, 0);
+        assert_eq!(last.index, 1);
+        assert_eq!(last.line_progress, 1.0);
+
+        // Serde roundtrip matches serialize_entries_to_json keys
+        let manual_json = serialize_entries_to_json(&entries);
+        let roundtripped: Vec<ParsedLyricsEntry> =
+            serde_json::from_str(&manual_json).expect("deserializes serialize_entries_to_json");
+        assert_eq!(roundtripped.len(), entries.len());
+        assert_eq!(roundtripped[0].time, entries[0].time);
+        assert_eq!(roundtripped[0].text, entries[0].text);
+        assert_eq!(
+            roundtripped[0].provider_translation_text,
+            entries[0].provider_translation_text
+        );
+
+        let focus_json = serde_json::to_string(&mid).expect("serialize focus state");
+        let focus_back: LyricsFocusState =
+            serde_json::from_str(&focus_json).expect("deserialize focus state");
+        assert_eq!(focus_back, mid);
     }
 }

@@ -12,6 +12,7 @@ pub mod audio_codec_pcm;
 pub mod audio_dsp_eq;
 pub mod audio_tags;
 pub mod cache_crypto;
+pub mod cover_palette;
 pub mod cue_pls_parser;
 pub mod dsp_filters;
 pub mod embedded_lyrics;
@@ -35,8 +36,12 @@ pub mod unified_history;
 pub mod waveform_peaks;
 
 pub use audio_tags::{
-    FlacMetadataWriteSpec, MetadataError, RichAudioMetadata, read_audio_metadata_bytes,
+    CoverArtData, FlacMetadataWriteSpec, MAX_AUDIO_FILE_BYTES, MetadataError, RichAudioMetadata,
+    extract_artwork_bytes, extract_cover_art, read_artwork_file, read_audio_metadata_bytes,
     read_audio_metadata_file, write_flac_metadata_bytes, write_flac_metadata_file,
+};
+pub use cover_palette::{
+    CoverPalette, ON_DARK_RGB, SURFACE_DARK_RGB, extract_cover_palette_rgba, wcag_contrast_ratio,
 };
 pub use embedded_lyrics::{
     EmbeddedLyricsBreakdown, extract_embedded_lyrics, extract_embedded_lyrics_breakdown,
@@ -47,10 +52,15 @@ pub use flac_remux::{
     verify_flac_integrity_bytes,
 };
 pub use lyrics_align::{LyricIntervalMs, LyricsAlignResult, align_lyrics_to_audio};
+pub use lyrics_parser::{
+    LyricsFocusState, ParsedLyricsEntry, ParsedWordTimestamp, find_current_line_index,
+    focus_state_at, parse_lyrics, parse_qrc, serialize_entries_to_json,
+};
 pub use planner::{
     AutoMixAnalysisRaw, AutoMixPlanRaw, AutoMixPreferredStyle, AutoMixStyleRaw, plan_automix,
     plan_automix_with_style,
 };
+pub use playback_dynamics::{WsolaScratch, time_stretch_wsola_mono, time_stretch_wsola_mono_into};
 pub use spectrum::{
     AcousticAuditReport, AuditError, BatchAuditReport, BatchAuditSummary, BoundedBatchAuditReport,
     DEFAULT_MAX_BATCH_AUDIT_FILES, FileAuditEntry, MAX_BATCH_AUDIT_FILES, SpectrogramData,

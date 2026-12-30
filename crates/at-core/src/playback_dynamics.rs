@@ -163,34 +163,75 @@ impl ReplayGainAccumulator {
     }
 }
 
-/// Time-domain WSOLA (Waveform Similarity Overlap-Add) pitch-preserving tempo scaler for mono PCM.
-pub fn time_stretch_wsola_mono(input: &[f32], sample_rate: i32, tempo: f32) -> Vec<f32> {
+/// Reusable scratch buffers for allocation-free steady-state WSOLA time-stretching.
+#[derive(Debug, Default, Clone)]
+pub struct WsolaScratch {
+    norm: Vec<f32>,
+    window: Vec<f32>,
+    window_len: usize,
+}
+
+impl WsolaScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_hann_window(&mut self, win_len: usize) {
+        if self.window_len == win_len && self.window.len() == win_len {
+            return;
+        }
+        self.window.clear();
+        self.window
+            .reserve(win_len.saturating_sub(self.window.capacity()));
+        let denom = win_len as f32;
+        for i in 0..win_len {
+            let phase = std::f32::consts::PI * (i as f32) / denom;
+            let s = phase.sin();
+            self.window.push(s * s);
+        }
+        self.window_len = win_len;
+    }
+}
+
+/// Time-domain WSOLA (Waveform Similarity Overlap-Add) pitch-preserving tempo scaler for mono PCM,
+/// reusing `scratch` and writing into `out` to avoid steady-state heap allocations.
+pub fn time_stretch_wsola_mono_into(
+    input: &[f32],
+    sample_rate: i32,
+    tempo: f32,
+    scratch: &mut WsolaScratch,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
     if input.is_empty() || sample_rate <= 0 {
-        return Vec::new();
+        return;
     }
     if !tempo.is_finite() || tempo <= 0.0 {
-        return input.to_vec();
+        out.extend_from_slice(input);
+        return;
     }
     let ratio = tempo.clamp(0.5, 2.0);
     if (ratio - 1.0).abs() < 1e-3 {
-        return input.to_vec();
+        out.extend_from_slice(input);
+        return;
     }
     let win_len = (((sample_rate as f32) * 0.04).round() as usize).clamp(256, 4096) & !1usize;
     let half_win = win_len / 2;
     let search_tol = (half_win / 2).max(16);
     if input.len() <= win_len + search_tol {
-        return input.to_vec();
+        out.extend_from_slice(input);
+        return;
     }
 
     let expected_len = ((input.len() as f32) / ratio).round().max(1.0) as usize;
-    let mut out = vec![0.0f32; expected_len + win_len];
-    let mut norm = vec![0.0f32; expected_len + win_len];
-    let window: Vec<f32> = (0..win_len)
-        .map(|i| {
-            let phase = std::f32::consts::PI * (i as f32) / (win_len as f32);
-            phase.sin().powi(2)
-        })
-        .collect();
+    let buf_len = expected_len + win_len;
+    out.resize(buf_len, 0.0);
+    scratch.norm.clear();
+    scratch.norm.resize(buf_len, 0.0);
+    scratch.ensure_hann_window(win_len);
+
+    let window = &scratch.window[..win_len];
+    let norm = &mut scratch.norm[..buf_len];
 
     let mut out_pos = 0usize;
     let mut in_pos = 0usize;
@@ -199,23 +240,28 @@ pub fn time_stretch_wsola_mono(input: &[f32], sample_rate: i32, tempo: f32) -> V
 
     // Seed first frame cleanly
     for i in 0..win_len {
-        out[i] += input[i] * window[i];
-        norm[i] += window[i];
+        let w = window[i];
+        out[i] += input[i] * w;
+        norm[i] += w;
     }
     out_pos += syn_hop;
     in_pos += ana_hop;
 
-    while in_pos + win_len <= input.len() && out_pos + win_len <= out.len() {
+    while in_pos + win_len <= input.len() && out_pos + win_len <= buf_len {
         let min_cand = in_pos.saturating_sub(search_tol);
         let max_cand = (in_pos + search_tol).min(input.len() - win_len);
         let mut best_offset = in_pos;
         let mut best_corr = f32::NEG_INFINITY;
 
         // Cross-correlate overlap tail in output against candidate head
+        let out_overlap = &out[out_pos..out_pos + half_win];
         for cand in (min_cand..=max_cand).step_by(2) {
+            let cand_slice = &input[cand..cand + half_win];
             let mut dot = 0.0f32;
-            for k in (0..half_win).step_by(2) {
-                dot += out[out_pos + k] * input[cand + k];
+            let mut k = 0usize;
+            while k < half_win {
+                dot += out_overlap[k] * cand_slice[k];
+                k += 2;
             }
             if dot > best_corr {
                 best_corr = dot;
@@ -223,10 +269,13 @@ pub fn time_stretch_wsola_mono(input: &[f32], sample_rate: i32, tempo: f32) -> V
             }
         }
 
+        let src_frame = &input[best_offset..best_offset + win_len];
+        let dst_frame = &mut out[out_pos..out_pos + win_len];
+        let norm_frame = &mut norm[out_pos..out_pos + win_len];
         for i in 0..win_len {
             let w = window[i];
-            out[out_pos + i] += input[best_offset + i] * w;
-            norm[out_pos + i] += w;
+            dst_frame[i] += src_frame[i] * w;
+            norm_frame[i] += w;
         }
         out_pos += syn_hop;
         in_pos += ana_hop;
@@ -239,6 +288,13 @@ pub fn time_stretch_wsola_mono(input: &[f32], sample_rate: i32, tempo: f32) -> V
         }
     }
     out.truncate(final_len);
+}
+
+/// Time-domain WSOLA (Waveform Similarity Overlap-Add) pitch-preserving tempo scaler for mono PCM.
+pub fn time_stretch_wsola_mono(input: &[f32], sample_rate: i32, tempo: f32) -> Vec<f32> {
+    let mut scratch = WsolaScratch::new();
+    let mut out = Vec::new();
+    time_stretch_wsola_mono_into(input, sample_rate, tempo, &mut scratch, &mut out);
     out
 }
 
@@ -300,5 +356,34 @@ mod tests {
         assert_eq!(time_stretch_wsola_mono(&input, 48_000, f32::NAN), input);
         assert_eq!(time_stretch_wsola_mono(&input, 48_000, 0.0), input);
         assert_eq!(time_stretch_wsola_mono(&input, 48_000, -1.5), input);
+    }
+
+    #[test]
+    fn wsola_into_matches_allocating_api_and_reuses_buffers() {
+        let tone: Vec<f32> = (0..24_000)
+            .map(|i| 0.45 * (TAU * 330.0 * (i as f32) / 48_000.0).sin())
+            .collect();
+
+        let mut scratch = WsolaScratch::new();
+        let mut out = Vec::new();
+
+        for tempo in [0.75f32, 1.0, 1.5] {
+            let expected = time_stretch_wsola_mono(&tone, 48_000, tempo);
+            time_stretch_wsola_mono_into(&tone, 48_000, tempo, &mut scratch, &mut out);
+            assert_eq!(out, expected, "mismatch for tempo={tempo}");
+        }
+
+        // Steady-state calls at the same tempo reuse output & scratch allocations without reallocation.
+        time_stretch_wsola_mono_into(&tone, 48_000, 1.25, &mut scratch, &mut out);
+        let out_ptr = out.as_ptr();
+        let out_cap = out.capacity();
+        let norm_ptr = scratch.norm.as_ptr();
+        let win_ptr = scratch.window.as_ptr();
+
+        time_stretch_wsola_mono_into(&tone, 48_000, 1.25, &mut scratch, &mut out);
+        assert_eq!(out.as_ptr(), out_ptr);
+        assert_eq!(out.capacity(), out_cap);
+        assert_eq!(scratch.norm.as_ptr(), norm_ptr);
+        assert_eq!(scratch.window.as_ptr(), win_ptr);
     }
 }

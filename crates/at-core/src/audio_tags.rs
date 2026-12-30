@@ -1839,12 +1839,111 @@ pub fn read_audio_metadata_bytes(data: &[u8], extension: Option<&str>) -> RichAu
     }
 }
 
+/// Maximum audio file size read into memory by file-based `at-core` helpers (512 MiB).
+pub const MAX_AUDIO_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Read a file into memory enforcing a hard byte cap to prevent unbounded OOM spikes.
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path)?;
+    let meta_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if meta_len > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "file size ({meta_len} bytes) exceeds maximum allowed limit ({max_bytes} bytes)"
+            ),
+        ));
+    }
+
+    let mut buf = Vec::new();
+    let reserve_hint = usize::try_from(meta_len.min(max_bytes)).unwrap_or(0);
+    if reserve_hint > 0 {
+        buf.try_reserve_exact(reserve_hint).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!("failed to reserve {reserve_hint} bytes: {e}"),
+            )
+        })?;
+    }
+
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed limit ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Extracted embedded album cover art payload and dimensions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverArtData {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// Extracts a zero-copy slice of the embedded cover artwork bytes and its MIME type
+/// from container bytes (FLAC `PICTURE`, ID3v2 `APIC`/`PIC`, MP4 `covr`).
+pub fn extract_artwork_bytes(data: &[u8]) -> Option<(&[u8], String)> {
+    let base = parse_audio_tags(data)?;
+    let off = base.artwork_offset?;
+    let len = base.artwork_len?;
+    if len == 0 {
+        return None;
+    }
+    let img = data.get(off..).and_then(|tail| tail.get(..len))?;
+    let mime = base
+        .artwork_mime
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| parse_image_dimensions(img).map(|(_, _, m)| m.to_string()))
+        .unwrap_or_else(|| sniff_image_mime(img).to_string());
+    Some((img, mime))
+}
+
+/// Extracts embedded cover artwork bytes, MIME type, and parsed pixel dimensions
+/// from container bytes.
+pub fn extract_cover_art(data: &[u8]) -> Option<CoverArtData> {
+    let (img, mime) = extract_artwork_bytes(data)?;
+    let dims = parse_image_dimensions(img)
+        .filter(|(w, h, _)| *w > 0 && *h > 0)
+        .map(|(w, h, _)| (w, h))
+        .or_else(|| {
+            if data.starts_with(b"fLaC") {
+                let mut extra = ExtraTags::default();
+                scan_flac_extra_blocks(data, &mut extra);
+                extra.flac_picture_dims
+            } else {
+                None
+            }
+        });
+    Some(CoverArtData {
+        bytes: img.to_vec(),
+        mime,
+        width: dims.map(|(w, _)| w),
+        height: dims.map(|(_, h)| h),
+    })
+}
+
 /// Read full `RichAudioMetadata` from a file path on disk.
 pub fn read_audio_metadata_file(path: &Path) -> Result<RichAudioMetadata, MetadataError> {
-    let bytes = fs::read(path)
+    let bytes = read_file_bounded(path, MAX_AUDIO_FILE_BYTES)
         .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
     let ext = path.extension().and_then(|s| s.to_str());
     Ok(read_audio_metadata_bytes(&bytes, ext))
+}
+
+/// Read embedded cover artwork from an audio file on disk using bounded I/O.
+pub fn read_artwork_file(path: &Path) -> Result<Option<CoverArtData>, MetadataError> {
+    let bytes = read_file_bounded(path, MAX_AUDIO_FILE_BYTES)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    Ok(extract_cover_art(&bytes))
 }
 
 fn build_vorbis_comment_payload(
@@ -2045,7 +2144,10 @@ pub fn write_flac_metadata_bytes<'a>(
     Ok(out)
 }
 
-pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_atomic_with<F>(path: &Path, write_fn: F) -> std::io::Result<()>
+where
+    F: FnOnce(&mut std::io::BufWriter<fs::File>) -> std::io::Result<()>,
+{
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2061,7 +2163,7 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()
         .unwrap_or("output.bin");
     let pid = std::process::id();
 
-    let (tmp_path, mut tmp_file) = loop {
+    let (tmp_path, tmp_file) = loop {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.{pid}.{seq}.tmp"));
         match fs::OpenOptions::new()
@@ -2075,13 +2177,15 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()
         }
     };
 
-    let write_res = tmp_file
-        .write_all(bytes)
-        .and_then(|()| tmp_file.sync_all())
-        .and_then(|()| {
-            drop(tmp_file);
-            fs::rename(&tmp_path, path)
-        });
+    let write_res = (|| {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, tmp_file);
+        write_fn(&mut writer)?;
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -2089,12 +2193,17 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()
     Ok(())
 }
 
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    write_file_atomic_with(path, |writer| writer.write_all(bytes))
+}
+
 /// Losslessly update metadata blocks of a native `.flac` file on disk atomically and return updated `RichAudioMetadata`.
 pub fn write_flac_metadata_file(
     path: &Path,
     spec: &FlacMetadataWriteSpec,
 ) -> Result<RichAudioMetadata, MetadataError> {
-    let original = fs::read(path)
+    let original = read_file_bounded(path, MAX_AUDIO_FILE_BYTES)
         .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
     let updated = write_flac_metadata_bytes(&original, spec)?;
     write_file_atomic(path, &updated).map_err(|e| {
@@ -2407,5 +2516,135 @@ mod round_trip_tests {
         let m2l3 = parse_mpeg_audio_only(&make_mpeg_xing(2, 1, 8, 0, 100), 0).unwrap();
         assert_eq!(m2l3.bitrate_kbps, Some(64));
         assert_eq!(m2l3.duration_ms, Some((100 * 576 * 1000) / 22_050));
+    }
+
+    #[test]
+    fn read_file_bounded_enforces_limit_cleanly() {
+        let unique = format!(
+            "at_bounded_read_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        fs::write(&path, vec![0x42u8; 64]).unwrap();
+
+        let ok = read_file_bounded(&path, 64).expect("file at exact limit succeeds");
+        assert_eq!(ok.len(), 64);
+
+        let err = read_file_bounded(&path, 63).expect_err("file over limit fails");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn extracts_cover_art_from_flac_id3_mp4_and_handles_missing_artwork() {
+        let png: [u8; 24] = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG sig
+            0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR
+            0x00, 0x00, 0x01, 0x90, // width = 400
+            0x00, 0x00, 0x01, 0x2C, // height = 300
+        ];
+
+        // 1. FLAC without cover art -> None
+        let bare_flac = test_helpers::build_native_flac_from_i16(&vec![0i16; 1024], 44_100, 512);
+        assert!(extract_artwork_bytes(&bare_flac).is_none());
+        assert!(extract_cover_art(&bare_flac).is_none());
+
+        // 2. FLAC with embedded PNG PICTURE
+        let spec = FlacMetadataWriteSpec {
+            title: Some("Cover Test".into()),
+            cover_art_bytes: Some(png.to_vec()),
+            cover_art_mime: Some("image/png".into()),
+            ..Default::default()
+        };
+        let flac_with_art = write_flac_metadata_bytes(&bare_flac, &spec).unwrap();
+        let (slice, mime) = extract_artwork_bytes(&flac_with_art).expect("flac artwork slice");
+        assert_eq!(slice, &png);
+        assert_eq!(mime, "image/png");
+        let cover = extract_cover_art(&flac_with_art).expect("flac cover art");
+        assert_eq!(cover.bytes, png);
+        assert_eq!(cover.mime, "image/png");
+        assert_eq!(cover.width, Some(400));
+        assert_eq!(cover.height, Some(300));
+
+        // 3. Disk helper read_artwork_file
+        let unique = format!(
+            "at_cover_file_{}_{}.flac",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(unique);
+        fs::write(&path, &flac_with_art).unwrap();
+        assert_eq!(read_artwork_file(&path).unwrap(), Some(cover.clone()));
+        let _ = fs::remove_file(&path);
+
+        // 4. ID3v2.3 MP3 with APIC frame
+        let mut apic_body = Vec::new();
+        apic_body.push(0x00); // ISO-8859-1
+        apic_body.extend_from_slice(b"image/png\0");
+        apic_body.push(0x03); // front cover
+        apic_body.push(0x00); // empty description
+        apic_body.extend_from_slice(&png);
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"APIC");
+        frame.extend_from_slice(&(apic_body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0x00, 0x00]); // flags
+        frame.extend_from_slice(&apic_body);
+
+        let tag_size = frame.len() as u32;
+        let syncsafe = [
+            ((tag_size >> 21) & 0x7F) as u8,
+            ((tag_size >> 14) & 0x7F) as u8,
+            ((tag_size >> 7) & 0x7F) as u8,
+            (tag_size & 0x7F) as u8,
+        ];
+        let mut mp3 = Vec::new();
+        mp3.extend_from_slice(b"ID3");
+        mp3.extend_from_slice(&[3, 0, 0]);
+        mp3.extend_from_slice(&syncsafe);
+        mp3.extend_from_slice(&frame);
+        let id3_cover = extract_cover_art(&mp3).expect("id3 cover art");
+        assert_eq!(id3_cover.bytes, png);
+        assert_eq!(id3_cover.mime, "image/png");
+        assert_eq!(id3_cover.width, Some(400));
+        assert_eq!(id3_cover.height, Some(300));
+
+        // 5. MP4 with covr atom
+        fn box_bytes(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out
+        }
+        let mut data_payload = Vec::new();
+        data_payload.extend_from_slice(&14u32.to_be_bytes()); // PNG type indicator
+        data_payload.extend_from_slice(&0u32.to_be_bytes()); // locale
+        data_payload.extend_from_slice(&png);
+        let data_box = box_bytes(b"data", &data_payload);
+        let covr_box = box_bytes(b"covr", &data_box);
+        let ilst_box = box_bytes(b"ilst", &covr_box);
+        let mut meta_payload = vec![0u8; 4]; // FullBox version/flags
+        meta_payload.extend_from_slice(&ilst_box);
+        let meta_box = box_bytes(b"meta", &meta_payload);
+        let udta_box = box_bytes(b"udta", &meta_box);
+        let moov_box = box_bytes(b"moov", &udta_box);
+        let ftyp_box = box_bytes(b"ftyp", b"M4A \0\0\0\0isom");
+        let mut mp4 = ftyp_box;
+        mp4.extend_from_slice(&moov_box);
+
+        let mp4_cover = extract_cover_art(&mp4).expect("mp4 cover art");
+        assert_eq!(mp4_cover.bytes, png);
+        assert_eq!(mp4_cover.mime, "image/png");
+        assert_eq!(mp4_cover.width, Some(400));
+        assert_eq!(mp4_cover.height, Some(300));
     }
 }

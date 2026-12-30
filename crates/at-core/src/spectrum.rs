@@ -684,7 +684,7 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
 
 /// Audit an audio file on disk and return `AcousticAuditReport`.
 pub fn audit_audio_file(path: &Path) -> Result<AcousticAuditReport, AuditError> {
-    let bytes = fs::read(path)
+    let bytes = crate::audio_tags::read_file_bounded(path, crate::audio_tags::MAX_AUDIO_FILE_BYTES)
         .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?;
     audit_audio_bytes(&bytes)
 }
@@ -1121,7 +1121,7 @@ pub fn build_spectrogram_from_file(
     range: SpectrogramRange,
 ) -> Result<SpectrogramData, AuditError> {
     validate_spectrogram_dimensions(width, height)?;
-    let bytes = fs::read(path)
+    let bytes = crate::audio_tags::read_file_bounded(path, crate::audio_tags::MAX_AUDIO_FILE_BYTES)
         .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?;
     build_spectrogram_from_bytes(&bytes, width, height, range)
 }

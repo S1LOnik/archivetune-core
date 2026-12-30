@@ -131,6 +131,7 @@ fn read_be_u64(bytes: &[u8], offset: usize) -> Option<u64> {
     ]))
 }
 
+#[cfg(test)]
 fn write_be_u24(out: &mut Vec<u8>, value: u32) {
     out.push(((value >> 16) & 0xFF) as u8);
     out.push(((value >> 8) & 0xFF) as u8);
@@ -1205,7 +1206,8 @@ pub fn verify_flac_integrity_bytes(bytes: &[u8]) -> FlacIntegrityResult {
 
 /// File-path wrapper around `verify_flac_integrity_bytes`.
 pub fn verify_flac_integrity(path: &Path) -> Result<FlacIntegrityResult, RemuxError> {
-    let bytes = fs::read(path).map_err(|e| RemuxError::Io(format!("Failed to read FLAC: {e}")))?;
+    let bytes = crate::audio_tags::read_file_bounded(path, crate::audio_tags::MAX_AUDIO_FILE_BYTES)
+        .map_err(|e| RemuxError::Io(format!("Failed to read FLAC: {e}")))?;
     Ok(verify_flac_integrity_bytes(&bytes))
 }
 
@@ -1300,7 +1302,18 @@ fn decode_flac_frames_to_mono<'a>(
     })
 }
 
-pub(crate) fn decode_wav_bytes_to_mono(bytes: &[u8]) -> Result<DecodedPcmMono, RemuxError> {
+struct WavInfo<'a> {
+    audio_format: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    bps_bytes: usize,
+    frame_stride: usize,
+    frame_count: usize,
+    data: &'a [u8],
+}
+
+fn parse_wav_info(bytes: &[u8]) -> Result<WavInfo<'_>, RemuxError> {
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(RemuxError::UnsupportedFormat("Not a RIFF/WAVE file".into()));
     }
@@ -1366,64 +1379,88 @@ pub(crate) fn decode_wav_bytes_to_mono(bytes: &[u8]) -> Result<DecodedPcmMono, R
         ));
     }
     let frame_count = data.len() / frame_stride;
-    check_mono_sample_count(frame_count as u64)?;
+    Ok(WavInfo {
+        audio_format,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        bps_bytes,
+        frame_stride,
+        frame_count,
+        data,
+    })
+}
+
+#[inline]
+fn decode_wav_frame_mono(info: &WavInfo<'_>, frame_idx: usize) -> Result<f32, RemuxError> {
+    let mut sum = 0.0f64;
+    let base = frame_idx * info.frame_stride;
+    for c in 0..(info.channels as usize) {
+        let off = base + c * info.bps_bytes;
+        let sample = match (info.audio_format, info.bits_per_sample) {
+            (1, 8) => ((info.data[off] as i16) - 128) as f32 / 128.0,
+            (1, 16) => {
+                let v = i16::from_le_bytes([info.data[off], info.data[off + 1]]);
+                v as f32 / 32_768.0
+            }
+            (1, 24) => {
+                let b0 = info.data[off] as i32;
+                let b1 = info.data[off + 1] as i32;
+                let b2 = (info.data[off + 2] as i8) as i32;
+                let v = (b2 << 16) | (b1 << 8) | b0;
+                v as f32 / 8_388_608.0
+            }
+            (1, 32) => {
+                let v = i32::from_le_bytes([
+                    info.data[off],
+                    info.data[off + 1],
+                    info.data[off + 2],
+                    info.data[off + 3],
+                ]);
+                (v as f64 / 2_147_483_648.0) as f32
+            }
+            (3, 32) => f32::from_le_bytes([
+                info.data[off],
+                info.data[off + 1],
+                info.data[off + 2],
+                info.data[off + 3],
+            ]),
+            _ => {
+                return Err(RemuxError::UnsupportedFormat(format!(
+                    "Unsupported WAV format={}, bits={}",
+                    info.audio_format, info.bits_per_sample
+                )));
+            }
+        };
+        if !sample.is_finite() {
+            return Err(RemuxError::CorruptContainer(
+                "WAV contains non-finite PCM samples".into(),
+            ));
+        }
+        sum += f64::from(sample);
+    }
+    Ok((sum / f64::from(info.channels)) as f32)
+}
+
+pub(crate) fn decode_wav_bytes_to_mono(bytes: &[u8]) -> Result<DecodedPcmMono, RemuxError> {
+    let info = parse_wav_info(bytes)?;
+    check_mono_sample_count(info.frame_count as u64)?;
     let mut mono = Vec::new();
-    mono.try_reserve_exact(frame_count)
+    mono.try_reserve_exact(info.frame_count)
         .map_err(|err| RemuxError::Decode(format!("Cannot allocate mono PCM: {err}")))?;
 
-    for f in 0..frame_count {
-        let mut sum = 0.0f64;
-        for c in 0..(channels as usize) {
-            let off = f * frame_stride + c * bps_bytes;
-            let sample = match (audio_format, bits_per_sample) {
-                (1, 8) => ((data[off] as i16) - 128) as f32 / 128.0,
-                (1, 16) => {
-                    let v = i16::from_le_bytes([data[off], data[off + 1]]);
-                    v as f32 / 32_768.0
-                }
-                (1, 24) => {
-                    let b0 = data[off] as i32;
-                    let b1 = data[off + 1] as i32;
-                    let b2 = (data[off + 2] as i8) as i32;
-                    let v = (b2 << 16) | (b1 << 8) | b0;
-                    v as f32 / 8_388_608.0
-                }
-                (1, 32) => {
-                    let v = i32::from_le_bytes([
-                        data[off],
-                        data[off + 1],
-                        data[off + 2],
-                        data[off + 3],
-                    ]);
-                    (v as f64 / 2_147_483_648.0) as f32
-                }
-                (3, 32) => {
-                    f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
-                }
-                _ => {
-                    return Err(RemuxError::UnsupportedFormat(format!(
-                        "Unsupported WAV format={audio_format}, bits={bits_per_sample}"
-                    )));
-                }
-            };
-            if !sample.is_finite() {
-                return Err(RemuxError::CorruptContainer(
-                    "WAV contains non-finite PCM samples".into(),
-                ));
-            }
-            sum += f64::from(sample);
-        }
-        mono.push((sum / f64::from(channels)) as f32);
+    for f in 0..info.frame_count {
+        mono.push(decode_wav_frame_mono(&info, f)?);
     }
 
     let total_samples_per_channel = mono.len() as u64;
     Ok(DecodedPcmMono {
         samples: mono,
-        sample_rate,
-        channels: channels as u32,
-        bit_depth: bits_per_sample as u32,
+        sample_rate: info.sample_rate,
+        channels: info.channels as u32,
+        bit_depth: info.bits_per_sample as u32,
         container: "WAV".to_string(),
-        codec: if audio_format == 3 {
+        codec: if info.audio_format == 3 {
             "PCM Float"
         } else {
             "PCM"
@@ -1431,6 +1468,40 @@ pub(crate) fn decode_wav_bytes_to_mono(bytes: &[u8]) -> Result<DecodedPcmMono, R
         .to_string(),
         total_samples_per_channel,
     })
+}
+
+fn decode_wav_windows_for_audit(
+    bytes: &[u8],
+    window_len: usize,
+    select_offsets: impl FnOnce(usize) -> Vec<usize>,
+) -> Result<Option<AuditPcmWindows>, RemuxError> {
+    if window_len == 0 {
+        return Ok(None);
+    }
+    let info = parse_wav_info(bytes)?;
+    let offsets = select_offsets(info.frame_count);
+    let mut windows = Vec::with_capacity(offsets.len());
+    for start in offsets {
+        let len = info.frame_count.saturating_sub(start).min(window_len);
+        let mut win = Vec::with_capacity(len);
+        for f in start..start + len {
+            win.push(decode_wav_frame_mono(&info, f)?);
+        }
+        windows.push(win);
+    }
+    Ok(Some(AuditPcmWindows {
+        windows,
+        sample_rate: info.sample_rate,
+        bit_depth: info.bits_per_sample as u32,
+        container: "WAV".to_string(),
+        codec: if info.audio_format == 3 {
+            "PCM Float"
+        } else {
+            "PCM"
+        }
+        .to_string(),
+        total_samples_per_channel: info.frame_count as u64,
+    }))
 }
 
 pub(crate) struct AuditPcmWindows {
@@ -1567,7 +1638,7 @@ pub(crate) fn decode_flac_audit_windows(
         );
     }
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
-        return Ok(None);
+        return decode_wav_windows_for_audit(bytes, window_len, select_offsets);
     }
     if is_mp4_container(bytes) {
         let extracted = extract_flac_from_fmp4(bytes)?;
@@ -2330,17 +2401,80 @@ fn encode_seektable(
     (buf, count)
 }
 
-fn write_flac_block(out: &mut Vec<u8>, is_last: bool, block_type: u8, payload: &[u8]) {
-    let hdr = (if is_last { 0x80 } else { 0x00 }) | (block_type & 0x7F);
-    out.push(hdr);
-    write_be_u24(out, payload.len() as u32);
-    out.extend_from_slice(payload);
+fn write_flac_block_to<W: std::io::Write>(
+    writer: &mut W,
+    is_last: bool,
+    block_type: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let len = payload.len() as u32;
+    let header = [
+        (if is_last { 0x80 } else { 0x00 }) | (block_type & 0x7F),
+        ((len >> 16) & 0xFF) as u8,
+        ((len >> 8) & 0xFF) as u8,
+        (len & 0xFF) as u8,
+    ];
+    writer.write_all(&header)?;
+    writer.write_all(payload)
 }
 
-/// Remux fMP4/DASH (`mp41`/`dash`/`cmfc`/`iso8`/etc. containing a FLAC track) OR clean/copy
-/// an already-native `.flac` stream into a 100% valid native `.flac` buffer with accurate
-/// `STREAMINFO` + `SEEKTABLE` + untouched FLAC audio frames.
-pub fn remux_fmp4_to_flac_bytes(bytes: &[u8]) -> Result<(Vec<u8>, FlacRemuxResult), RemuxError> {
+struct PreparedFlacRemux<'a> {
+    stream_info: FlacStreamInfo,
+    extra_blocks: Vec<(u8, &'a [u8])>,
+    seektable_bytes: Vec<u8>,
+    frame_slices: Vec<&'a [u8]>,
+    result: FlacRemuxResult,
+}
+
+fn compute_native_flac_output_size(
+    extra_blocks: &[(u8, &[u8])],
+    seektable_bytes: &[u8],
+    frame_slices: &[&[u8]],
+) -> u64 {
+    let mut size: u64 = 4 + 4 + 34; // "fLaC" + STREAMINFO header + 34-byte payload
+    for (_, payload) in extra_blocks {
+        size += 4 + payload.len() as u64;
+    }
+    if !seektable_bytes.is_empty() {
+        size += 4 + seektable_bytes.len() as u64;
+    }
+    for slice in frame_slices {
+        size += slice.len() as u64;
+    }
+    size
+}
+
+fn write_native_flac_to<W: std::io::Write>(
+    writer: &mut W,
+    prepared: &PreparedFlacRemux<'_>,
+) -> std::io::Result<()> {
+    writer.write_all(b"fLaC")?;
+
+    let has_seektable = !prepared.seektable_bytes.is_empty();
+    let has_extra = !prepared.extra_blocks.is_empty();
+    write_flac_block_to(
+        writer,
+        !has_seektable && !has_extra,
+        0,
+        &prepared.stream_info.to_bytes(),
+    )?;
+
+    for (idx, (block_type, payload)) in prepared.extra_blocks.iter().enumerate() {
+        let is_last = !has_seektable && idx + 1 == prepared.extra_blocks.len();
+        write_flac_block_to(writer, is_last, *block_type, payload)?;
+    }
+
+    if has_seektable {
+        write_flac_block_to(writer, true, 3, &prepared.seektable_bytes)?;
+    }
+
+    for slice in &prepared.frame_slices {
+        writer.write_all(slice)?;
+    }
+    Ok(())
+}
+
+fn prepare_remux_fmp4_to_flac<'a>(bytes: &'a [u8]) -> Result<PreparedFlacRemux<'a>, RemuxError> {
     if bytes.starts_with(b"fLaC") {
         let parsed = parse_native_flac_headers(bytes)?;
         let mut si = parsed.stream_info.clone();
@@ -2386,7 +2520,8 @@ pub fn remux_fmp4_to_flac_bytes(bytes: &[u8]) -> Result<(Vec<u8>, FlacRemuxResul
             .filter(|(bt, _)| *bt != 1 && *bt != 3)
             .collect();
         let (seektable_bytes, seekpoint_count) = encode_seektable(&frame_meta, si.sample_rate);
-        let out = assemble_native_flac(&si, &extra, &seektable_bytes, &frame_slices);
+        let output_size_bytes =
+            compute_native_flac_output_size(&extra, &seektable_bytes, &frame_slices);
         let duration_ms = ((total_samples as f64 / si.sample_rate as f64) * 1000.0).round() as u64;
         let result = FlacRemuxResult {
             input_container: "Native FLAC".to_string(),
@@ -2399,9 +2534,15 @@ pub fn remux_fmp4_to_flac_bytes(bytes: &[u8]) -> Result<(Vec<u8>, FlacRemuxResul
             duration_ms,
             seekpoint_count,
             md5_present: si.md5_is_nonzero(),
-            output_size_bytes: out.len() as u64,
+            output_size_bytes,
         };
-        return Ok((out, result));
+        return Ok(PreparedFlacRemux {
+            stream_info: si,
+            extra_blocks: extra,
+            seektable_bytes,
+            frame_slices,
+            result,
+        });
     }
 
     if !is_mp4_container(bytes) {
@@ -2470,8 +2611,7 @@ pub fn remux_fmp4_to_flac_bytes(bytes: &[u8]) -> Result<(Vec<u8>, FlacRemuxResul
     si.total_samples = total_samples;
 
     let (seektable_bytes, seekpoint_count) = encode_seektable(&frame_meta, si.sample_rate);
-    let out = assemble_native_flac(
-        &si,
+    let output_size_bytes = compute_native_flac_output_size(
         &extracted.extra_blocks,
         &seektable_bytes,
         &extracted.frames,
@@ -2489,9 +2629,27 @@ pub fn remux_fmp4_to_flac_bytes(bytes: &[u8]) -> Result<(Vec<u8>, FlacRemuxResul
         duration_ms,
         seekpoint_count,
         md5_present: si.md5_is_nonzero(),
-        output_size_bytes: out.len() as u64,
+        output_size_bytes,
     };
-    Ok((out, result))
+    Ok(PreparedFlacRemux {
+        stream_info: si,
+        extra_blocks: extracted.extra_blocks,
+        seektable_bytes,
+        frame_slices: extracted.frames,
+        result,
+    })
+}
+
+/// Remux fMP4/DASH (`mp41`/`dash`/`cmfc`/`iso8`/etc. containing a FLAC track) OR clean/copy
+/// an already-native `.flac` stream into a 100% valid native `.flac` buffer with accurate
+/// `STREAMINFO` + `SEEKTABLE` + untouched FLAC audio frames.
+pub fn remux_fmp4_to_flac_bytes(bytes: &[u8]) -> Result<(Vec<u8>, FlacRemuxResult), RemuxError> {
+    let prepared = prepare_remux_fmp4_to_flac(bytes)?;
+    let cap = usize::try_from(prepared.result.output_size_bytes).unwrap_or(0);
+    let mut out = Vec::with_capacity(cap);
+    write_native_flac_to(&mut out, &prepared)
+        .map_err(|e| RemuxError::Io(format!("Failed to assemble FLAC buffer: {e}")))?;
+    Ok((out, prepared.result))
 }
 
 fn flac_frame_size(len: usize) -> Result<u32, RemuxError> {
@@ -2503,51 +2661,27 @@ fn flac_frame_size(len: usize) -> Result<u32, RemuxError> {
     Ok(len as u32)
 }
 
-fn assemble_native_flac(
-    si: &FlacStreamInfo,
-    extra_blocks: &[(u8, &[u8])],
-    seektable_bytes: &[u8],
-    frame_slices: &[&[u8]],
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(b"fLaC");
-
-    let has_seektable = !seektable_bytes.is_empty();
-    let has_extra = !extra_blocks.is_empty();
-    write_flac_block(&mut out, !has_seektable && !has_extra, 0, &si.to_bytes());
-
-    for (idx, (block_type, payload)) in extra_blocks.iter().enumerate() {
-        let is_last = !has_seektable && idx + 1 == extra_blocks.len();
-        write_flac_block(&mut out, is_last, *block_type, payload);
-    }
-
-    if has_seektable {
-        write_flac_block(&mut out, true, 3, seektable_bytes);
-    }
-
-    for slice in frame_slices {
-        out.extend_from_slice(slice);
-    }
-    out
-}
-
-/// File-path wrapper around `remux_fmp4_to_flac_bytes`.
+/// File-path wrapper around `remux_fmp4_to_flac_bytes` that streams output frames
+/// directly to an atomic temporary file without allocating a second full-file buffer.
 pub fn remux_fmp4_to_flac(
     input_path: &Path,
     output_path: &Path,
 ) -> Result<FlacRemuxResult, RemuxError> {
     let input_bytes =
-        fs::read(input_path).map_err(|e| RemuxError::Io(format!("Failed to read input: {e}")))?;
-    let (out_bytes, result) = remux_fmp4_to_flac_bytes(&input_bytes)?;
+        crate::audio_tags::read_file_bounded(input_path, crate::audio_tags::MAX_AUDIO_FILE_BYTES)
+            .map_err(|e| RemuxError::Io(format!("Failed to read input: {e}")))?;
+    let prepared = prepare_remux_fmp4_to_flac(&input_bytes)?;
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .map_err(|e| RemuxError::Io(format!("Failed to create output directory: {e}")))?;
     }
-    crate::audio_tags::write_file_atomic(output_path, &out_bytes)
-        .map_err(|e| RemuxError::Io(format!("Failed to write output FLAC: {e}")))?;
-    Ok(result)
+    crate::audio_tags::write_file_atomic_with(output_path, |writer| {
+        write_native_flac_to(writer, &prepared)
+    })
+    .map_err(|e| RemuxError::Io(format!("Failed to write output FLAC: {e}")))?;
+    Ok(prepared.result)
 }
 
 // ---------------------------------------------------------------------------
@@ -2644,7 +2778,29 @@ pub(crate) mod test_helpers {
             md5: [0x11; 16],
         };
         let slices: Vec<&[u8]> = frames.iter().map(|v| v.as_slice()).collect();
-        assemble_native_flac(&si, &[], &[], &slices)
+        let output_size_bytes = compute_native_flac_output_size(&[], &[], &slices);
+        let prepared = PreparedFlacRemux {
+            stream_info: si,
+            extra_blocks: Vec::new(),
+            seektable_bytes: Vec::new(),
+            frame_slices: slices,
+            result: FlacRemuxResult {
+                input_container: "Native FLAC".to_string(),
+                was_already_flac: true,
+                sample_rate,
+                channels: 1,
+                bits_per_sample: 16,
+                total_samples: mono_samples.len() as u64,
+                frame_count: frames.len() as u64,
+                duration_ms: 0,
+                seekpoint_count: 0,
+                md5_present: true,
+                output_size_bytes,
+            },
+        };
+        let mut out = Vec::new();
+        write_native_flac_to(&mut out, &prepared).expect("vec write cannot fail");
+        out
     }
 
     fn mp4_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -3105,5 +3261,108 @@ mod tests {
         assert_eq!(fs::read(&out).unwrap(), good_bytes);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_remux_matches_in_memory_remux_bytes() {
+        let unique = format!(
+            "at_remux_stream_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+        let fmp4_path = dir.join("input.m4a");
+        let out_path = dir.join("output.flac");
+
+        let sample_rate = 48_000u32;
+        let samples: Vec<i16> = (0..4096)
+            .map(|i| ((i as f32 * 0.08).sin() * 12_000.0) as i16)
+            .collect();
+        let fmp4 = build_synthetic_fmp4_flac(&samples, sample_rate, 1024);
+        fs::write(&fmp4_path, &fmp4).unwrap();
+
+        let (expected_bytes, expected_res) =
+            remux_fmp4_to_flac_bytes(&fmp4).expect("in-memory remux succeeds");
+        let streamed_res =
+            remux_fmp4_to_flac(&fmp4_path, &out_path).expect("streaming remux succeeds");
+        let streamed_bytes = fs::read(&out_path).unwrap();
+
+        assert_eq!(streamed_bytes, expected_bytes);
+        assert_eq!(
+            streamed_res.output_size_bytes,
+            expected_res.output_size_bytes
+        );
+        assert_eq!(streamed_res.frame_count, expected_res.frame_count);
+        assert_eq!(streamed_res.total_samples, expected_res.total_samples);
+        assert_eq!(streamed_res.seekpoint_count, expected_res.seekpoint_count);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wav_windowed_audit_matches_full_pcm_decode() {
+        let sample_rate = 44_100u32;
+        let channels = 2u16;
+        let total_frames = 32_768usize;
+        let mut pcm_bytes = Vec::with_capacity(total_frames * channels as usize * 2);
+        for i in 0..total_frames {
+            let l = ((i as f32 * 0.05).sin() * 16_000.0) as i16;
+            let r = ((i as f32 * 0.09).cos() * 12_000.0) as i16;
+            pcm_bytes.extend_from_slice(&l.to_le_bytes());
+            pcm_bytes.extend_from_slice(&r.to_le_bytes());
+        }
+        let byte_rate = sample_rate * channels as u32 * 2;
+        let block_align = channels * 2;
+        let riff_size = (36 + pcm_bytes.len()) as u32;
+
+        let mut wav = Vec::with_capacity(44 + pcm_bytes.len());
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(pcm_bytes.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&pcm_bytes);
+
+        let full = decode_audio_bytes_to_mono(&wav).expect("full wav decode succeeds");
+        let windowed = decode_flac_audit_windows(&wav, 4096, |total| {
+            let span = total - 4096;
+            (0..4).map(|idx| (span * idx) / 3).collect()
+        })
+        .expect("windowed wav decode succeeds")
+        .expect("wav audit returns windows");
+
+        assert_eq!(windowed.sample_rate, full.sample_rate);
+        assert_eq!(windowed.bit_depth, full.bit_depth);
+        assert_eq!(windowed.container, full.container);
+        assert_eq!(windowed.codec, full.codec);
+        assert_eq!(
+            windowed.total_samples_per_channel,
+            full.samples.len() as u64
+        );
+        assert_eq!(windowed.windows.len(), 4);
+
+        let span = full.samples.len() - 4096;
+        for (idx, w) in windowed.windows.iter().enumerate() {
+            let start = (span * idx) / 3;
+            assert_eq!(w.len(), 4096);
+            let max_diff = w
+                .iter()
+                .zip(full.samples[start..start + 4096].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_diff < 1e-6, "window {idx} diff {max_diff}");
+        }
     }
 }

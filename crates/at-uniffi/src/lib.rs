@@ -885,6 +885,107 @@ pub fn verify_flac_integrity(path: String) -> Result<FlacIntegrityResult, AtCore
     Ok(res.into())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CoverArtData {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+impl From<at_core::CoverArtData> for CoverArtData {
+    fn from(v: at_core::CoverArtData) -> Self {
+        Self {
+            bytes: v.bytes,
+            mime: v.mime,
+            width: v.width,
+            height: v.height,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CoverPalette {
+    pub primary_rgb: Vec<u8>,
+    pub secondary_rgb: Vec<u8>,
+    pub accent_rgb: Vec<u8>,
+    pub on_accent_rgb: Vec<u8>,
+    pub gradient_top_rgb: Vec<u8>,
+    pub gradient_bottom_rgb: Vec<u8>,
+    pub is_dark: bool,
+    pub source_pixels: u32,
+}
+
+impl From<at_core::CoverPalette> for CoverPalette {
+    fn from(v: at_core::CoverPalette) -> Self {
+        Self {
+            primary_rgb: v.primary_rgb.to_vec(),
+            secondary_rgb: v.secondary_rgb.to_vec(),
+            accent_rgb: v.accent_rgb.to_vec(),
+            on_accent_rgb: v.on_accent_rgb.to_vec(),
+            gradient_top_rgb: v.gradient_top_rgb.to_vec(),
+            gradient_bottom_rgb: v.gradient_bottom_rgb.to_vec(),
+            is_dark: v.is_dark,
+            source_pixels: v.source_pixels,
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn read_audio_cover_art(path: String) -> Result<Option<CoverArtData>, AtCoreError> {
+    let cover = at_core::read_artwork_file(Path::new(&path))?;
+    Ok(cover.map(Into::into))
+}
+
+#[uniffi::export]
+pub fn extract_cover_art_bytes(data: Vec<u8>) -> Option<CoverArtData> {
+    at_core::extract_cover_art(&data).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn extract_cover_palette(rgba: Vec<u8>, width: u32, height: u32) -> Option<CoverPalette> {
+    at_core::extract_cover_palette_rgba(&rgba, width, height).map(Into::into)
+}
+
+#[uniffi::export]
+pub fn parse_lyrics_json(raw_lyrics: String) -> Result<String, AtCoreError> {
+    let entries = at_core::parse_lyrics(&raw_lyrics);
+    serde_json::to_string(&entries).map_err(|e| AtCoreError::InvalidInput { msg: e.to_string() })
+}
+
+#[uniffi::export]
+pub fn find_current_line_index(
+    line_times: Vec<i64>,
+    line_durations: Vec<i64>,
+    position_ms: i64,
+    lead_ms: i64,
+) -> i32 {
+    at_core::find_current_line_index(&line_times, &line_durations, position_ms, lead_ms)
+}
+
+#[uniffi::export]
+pub fn lyrics_focus_state_json(
+    raw_lyrics: String,
+    position_ms: i64,
+    lead_ms: i64,
+) -> Result<String, AtCoreError> {
+    let entries = at_core::parse_lyrics(&raw_lyrics);
+    let state = at_core::focus_state_at(&entries, position_ms, lead_ms);
+    serde_json::to_string(&state).map_err(|e| AtCoreError::InvalidInput { msg: e.to_string() })
+}
+
+#[uniffi::export]
+pub fn lyrics_focus_state_from_entries_json(
+    entries_json: String,
+    position_ms: i64,
+    lead_ms: i64,
+) -> Result<String, AtCoreError> {
+    let entries: Vec<at_core::ParsedLyricsEntry> = serde_json::from_str(&entries_json)
+        .map_err(|e| AtCoreError::InvalidInput { msg: e.to_string() })?;
+    let state = at_core::focus_state_at(&entries, position_ms, lead_ms);
+    serde_json::to_string(&state).map_err(|e| AtCoreError::InvalidInput { msg: e.to_string() })
+}
+
 #[derive(Debug, Clone, Copy, uniffi::Record)]
 pub struct LyricIntervalMs {
     pub start_ms: u32,
