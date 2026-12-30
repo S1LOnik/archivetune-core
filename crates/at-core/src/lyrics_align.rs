@@ -115,7 +115,7 @@ fn compute_vocal_envelope(samples: &[f32], sample_rate: u32, track_duration_ms: 
     let expected_frames = (track_duration_ms as usize / ENVELOPE_HOP_MS).max(1);
     let raw_frames = samples.len().div_ceil(hop_samples);
     let n_frames = raw_frames.max(expected_frames);
-    if n_frames > MAX_ENVELOPE_FRAMES || samples.iter().any(|sample| !sample.is_finite()) {
+    if n_frames > MAX_ENVELOPE_FRAMES {
         return Vec::new();
     }
 
@@ -124,11 +124,17 @@ fn compute_vocal_envelope(samples: &[f32], sample_rate: u32, track_duration_ms: 
         let mut sum_sq = 0.0_f64;
         if apply_bandpass {
             for &s in chunk {
+                if !s.is_finite() {
+                    return Vec::new();
+                }
                 let y = lp.process(hp.process(s as f64));
                 sum_sq += y * y;
             }
         } else {
             for &s in chunk {
+                if !s.is_finite() {
+                    return Vec::new();
+                }
                 let x = s as f64;
                 sum_sq += x * x;
             }

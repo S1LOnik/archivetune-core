@@ -138,7 +138,7 @@ impl CacheStore {
             )?;
             let mut insert_stmt = tx.prepare_cached(
                 r#"
-                INSERT INTO stats_events (
+                INSERT OR IGNORE INTO stats_events (
                     event_uuid, source_device_id, song_id, timestamp_ms,
                     play_time_ms, updated_at_ms, title, artist, album,
                     thumbnail_url, duration_ms, source
@@ -164,15 +164,35 @@ impl CacheStore {
             )?;
 
             for ev in events {
+                let source_str = track_source_as_str(ev.song_meta.source);
+                let inserted = insert_stmt.execute(params![
+                    ev.event_uuid,
+                    ev.source_device_id,
+                    ev.song_id,
+                    ev.timestamp_ms,
+                    ev.play_time_ms,
+                    ev.updated_at_ms,
+                    ev.song_meta.title,
+                    ev.song_meta.artist,
+                    ev.song_meta.album,
+                    ev.song_meta.thumbnail_url,
+                    ev.song_meta.duration_ms,
+                    source_str,
+                ])?;
+                if inserted > 0 {
+                    report.accepted_count += 1;
+                    continue;
+                }
+
                 let existing: Option<ConnectStatsEvent> = select_stmt
                     .query_row(params![ev.event_uuid], row_to_event)
                     .optional()?;
-
-                let source_str = track_source_as_str(ev.song_meta.source);
-
-                match existing {
-                    None => {
-                        insert_stmt.execute(params![
+                if let Some(old) = existing {
+                    // Resolve equal time and playback counters identically on every replica.
+                    let should_update = (ev.updated_at_ms, ev.play_time_ms, ev)
+                        > (old.updated_at_ms, old.play_time_ms, &old);
+                    if should_update {
+                        update_stmt.execute(params![
                             ev.event_uuid,
                             ev.source_device_id,
                             ev.song_id,
@@ -186,31 +206,9 @@ impl CacheStore {
                             ev.song_meta.duration_ms,
                             source_str,
                         ])?;
-                        report.accepted_count += 1;
-                    }
-                    Some(old) => {
-                        // Resolve equal time and playback counters identically on every replica.
-                        let should_update = (ev.updated_at_ms, ev.play_time_ms, ev)
-                            > (old.updated_at_ms, old.play_time_ms, &old);
-                        if should_update {
-                            update_stmt.execute(params![
-                                ev.event_uuid,
-                                ev.source_device_id,
-                                ev.song_id,
-                                ev.timestamp_ms,
-                                ev.play_time_ms,
-                                ev.updated_at_ms,
-                                ev.song_meta.title,
-                                ev.song_meta.artist,
-                                ev.song_meta.album,
-                                ev.song_meta.thumbnail_url,
-                                ev.song_meta.duration_ms,
-                                source_str,
-                            ])?;
-                            report.updated_count += 1;
-                        } else {
-                            report.skipped_count += 1;
-                        }
+                        report.updated_count += 1;
+                    } else {
+                        report.skipped_count += 1;
                     }
                 }
             }
@@ -366,9 +364,16 @@ impl CacheStore {
             }
         }
         if !evicted.is_empty() {
-            let mut delete_stmt = tx.prepare_cached("DELETE FROM cache_objects WHERE atid = ?1")?;
-            for atid in &evicted {
-                delete_stmt.execute(params![atid])?;
+            for chunk in evicted.chunks(500) {
+                let mut sql = String::from("DELETE FROM cache_objects WHERE atid IN (");
+                for i in 0..chunk.len() {
+                    if i > 0 {
+                        sql.push(',');
+                    }
+                    sql.push('?');
+                }
+                sql.push(')');
+                tx.execute(&sql, rusqlite::params_from_iter(chunk.iter()))?;
             }
         }
         tx.commit()?;

@@ -217,10 +217,7 @@ impl FfiQueueCrdt {
     ) -> Result<String, FfiError> {
         let track = serde_json::from_str(&track_json)
             .map_err(|e| FfiError::InvalidInput { msg: e.to_string() })?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let op = guard.local_insert(item_id, after_item_id, track);
         serde_json::to_string(&op).map_err(|e| FfiError::Internal { msg: e.to_string() })
     }
@@ -228,18 +225,12 @@ impl FfiQueueCrdt {
     pub fn apply_op_json(&self, op_json: String) -> Result<bool, FfiError> {
         let op: QueueOp = serde_json::from_str(&op_json)
             .map_err(|e| FfiError::InvalidInput { msg: e.to_string() })?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard.apply(op))
     }
 
     pub fn materialize_json(&self) -> Result<String, FfiError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let items = guard.materialize();
         serde_json::to_string(&items).map_err(|e| FfiError::Internal { msg: e.to_string() })
     }
@@ -265,20 +256,14 @@ impl FfiClockSync {
         server_time_ms: u64,
         client_recv_at_ms: u64,
     ) -> Result<i64, FfiError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard
             .record_ws_pong(client_sent_at_ms, server_time_ms, client_recv_at_ms)
             .offset_ms)
     }
 
     pub fn estimated_offset_ms(&self) -> Result<i64, FfiError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(guard.estimated_offset_ms())
     }
 
@@ -287,10 +272,7 @@ impl FfiClockSync {
         now_local_ms: u64,
         min_lead_ms: u64,
     ) -> Result<String, FfiError> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let plan = schedule_handoff(now_local_ms, &guard, min_lead_ms);
         serde_json::to_string(&plan).map_err(|e| FfiError::Internal { msg: e.to_string() })
     }
@@ -324,10 +306,7 @@ impl FfiCacheStore {
     pub fn merge_stats_json(&self, events_json: String) -> Result<String, FfiError> {
         let events: Vec<ConnectStatsEvent> = serde_json::from_str(&events_json)
             .map_err(|e| FfiError::InvalidInput { msg: e.to_string() })?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let report = guard
             .merge_stats_events(&events)
             .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
@@ -337,10 +316,7 @@ impl FfiCacheStore {
     pub fn upsert_cache_object_json(&self, record_json: String) -> Result<(), FfiError> {
         let rec: CacheObjectRecord = serde_json::from_str(&record_json)
             .map_err(|e| FfiError::InvalidInput { msg: e.to_string() })?;
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|e| FfiError::Internal { msg: e.to_string() })?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .upsert_cache_object(&rec)
             .map_err(|e| FfiError::Internal { msg: e.to_string() })

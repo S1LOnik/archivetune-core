@@ -532,6 +532,36 @@ impl<'a> BitReader<'a> {
         Ok(i64::from(folded >> 1) ^ -i64::from(folded & 1))
     }
 
+    fn skip_bits(&mut self, mut n: usize) -> Result<(), RemuxError> {
+        while n > 0 {
+            if self.byte_pos >= self.data.len() {
+                return Err(RemuxError::Decode(
+                    "Unexpected EOF reading FLAC bits".into(),
+                ));
+            }
+            let avail = usize::from(8 - self.bit_pos);
+            if n >= avail {
+                n -= avail;
+                self.bit_pos = 0;
+                self.byte_pos += 1;
+                let full_bytes = n / 8;
+                if full_bytes > 0 {
+                    if full_bytes > self.data.len() - self.byte_pos {
+                        return Err(RemuxError::Decode(
+                            "Unexpected EOF reading FLAC bits".into(),
+                        ));
+                    }
+                    self.byte_pos += full_bytes;
+                    n %= 8;
+                }
+            } else {
+                self.bit_pos += n as u8;
+                n = 0;
+            }
+        }
+        Ok(())
+    }
+
     fn align_to_byte(&mut self) -> Result<usize, RemuxError> {
         if self.bit_pos != 0 {
             let rem = 8 - self.bit_pos;
@@ -597,6 +627,148 @@ fn decode_residuals(
                 out[idx] = br.read_rice_signed(p)?;
                 idx += 1;
             }
+        }
+    }
+    Ok(())
+}
+
+fn skip_residuals(
+    br: &mut BitReader<'_>,
+    block_size: usize,
+    predictor_order: usize,
+) -> Result<(), RemuxError> {
+    let coding_method = br.read_bits_u32(2)?;
+    let param_bits = match coding_method {
+        0 => 4u8,
+        1 => 5u8,
+        _ => {
+            return Err(RemuxError::Decode(format!(
+                "Reserved Rice residual coding method {coding_method}"
+            )));
+        }
+    };
+    let escape_param = (1u32 << param_bits) - 1;
+    let partition_order = br.read_bits_u32(4)? as usize;
+    let num_partitions = 1usize << partition_order;
+    if !block_size.is_multiple_of(num_partitions) {
+        return Err(RemuxError::Decode(
+            "FLAC block_size not divisible by residual partition count".into(),
+        ));
+    }
+    let partition_samples = block_size / num_partitions;
+    if partition_samples < predictor_order {
+        return Err(RemuxError::Decode(
+            "Invalid FLAC partition size < predictor order".into(),
+        ));
+    }
+
+    for part in 0..num_partitions {
+        let count = if part == 0 {
+            partition_samples
+                .checked_sub(predictor_order)
+                .ok_or_else(|| RemuxError::Decode("Invalid FLAC partition 0 sample count".into()))?
+        } else {
+            partition_samples
+        };
+        let rice_param = br.read_bits_u32(param_bits)?;
+        if rice_param == escape_param {
+            let raw_bits = br.read_bits_u32(5)? as usize;
+            let total_bits = count
+                .checked_mul(raw_bits)
+                .ok_or_else(|| RemuxError::Decode("FLAC escape residual length overflow".into()))?;
+            br.skip_bits(total_bits)?;
+        } else {
+            let p = rice_param as u8;
+            for _ in 0..count {
+                let msb = br.read_unary_zeros()?;
+                let lsb = br.read_bits_u32(p)?;
+                let folded = (u64::from(msb) << p) | u64::from(lsb);
+                u32::try_from(folded).map_err(|_| {
+                    RemuxError::Decode("FLAC residual exceeds signed 32-bit range".into())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn skip_subframe(
+    br: &mut BitReader<'_>,
+    block_size: usize,
+    channel_bps: u8,
+) -> Result<(), RemuxError> {
+    let zero_pad = br.read_bit()?;
+    if zero_pad != 0 {
+        return Err(RemuxError::Decode(
+            "Subframe header leading padding bit is non-zero".into(),
+        ));
+    }
+    let subframe_type = br.read_bits_u32(6)?;
+    let has_wasted_bits = br.read_bit()? != 0;
+    let wasted_bits = if has_wasted_bits {
+        br.read_unary_zeros()? + 1
+    } else {
+        0
+    };
+    if wasted_bits >= u32::from(channel_bps) {
+        return Err(RemuxError::Decode(
+            "Wasted bits exhaust channel sample width".into(),
+        ));
+    }
+    let effective_bps = (channel_bps - wasted_bits as u8) as usize;
+
+    match subframe_type {
+        // CONSTANT
+        0 => br.skip_bits(effective_bps)?,
+        // VERBATIM
+        1 => {
+            let total_bits = block_size
+                .checked_mul(effective_bps)
+                .ok_or_else(|| RemuxError::Decode("FLAC verbatim subframe overflow".into()))?;
+            br.skip_bits(total_bits)?;
+        }
+        // FIXED (type 8..=12 => order 0..=4)
+        8..=12 => {
+            let order = (subframe_type - 8) as usize;
+            if order > block_size {
+                return Err(RemuxError::Decode("FIXED order > block_size".into()));
+            }
+            let warmup_bits = order
+                .checked_mul(effective_bps)
+                .ok_or_else(|| RemuxError::Decode("FLAC FIXED warmup overflow".into()))?;
+            br.skip_bits(warmup_bits)?;
+            skip_residuals(br, block_size, order)?;
+        }
+        // LPC (type 32..=63 => order 1..=32)
+        32..=63 => {
+            let order = (subframe_type - 31) as usize;
+            if order > block_size {
+                return Err(RemuxError::Decode("LPC order > block_size".into()));
+            }
+            let warmup_bits = order
+                .checked_mul(effective_bps)
+                .ok_or_else(|| RemuxError::Decode("FLAC LPC warmup overflow".into()))?;
+            br.skip_bits(warmup_bits)?;
+            let precision = (br.read_bits_u32(4)? + 1) as usize;
+            if precision == 16 {
+                return Err(RemuxError::Decode("Invalid LPC precision 16".into()));
+            }
+            let shift = br.read_signed_bits(5)?;
+            if shift < 0 {
+                return Err(RemuxError::Decode(format!(
+                    "Negative LPC quantization shift {shift}"
+                )));
+            }
+            let coeff_bits = order
+                .checked_mul(precision)
+                .ok_or_else(|| RemuxError::Decode("FLAC LPC coeff overflow".into()))?;
+            br.skip_bits(coeff_bits)?;
+            skip_residuals(br, block_size, order)?;
+        }
+        other => {
+            return Err(RemuxError::Decode(format!(
+                "Reserved FLAC subframe type {other}"
+            )));
         }
     }
     Ok(())
@@ -729,14 +901,55 @@ fn decode_subframe(
 
 type DecodedFlacFrame = (usize, FlacFrameHeader, Vec<Vec<i64>>, bool);
 
-/// Parse and decode one complete FLAC frame starting at `offset`, returning
-/// `(frame_end_offset, header, per_channel_samples, crc_ok)`.
-fn decode_single_flac_frame(
+/// Parse and validate one complete FLAC frame without allocating or reconstructing PCM.
+fn scan_single_flac_frame_with_header(
+    bytes: &[u8],
+    offset: usize,
+    header: &FlacFrameHeader,
+) -> Result<(usize, bool), RemuxError> {
+    let mut br = BitReader::new(bytes, offset + header.header_len);
+    let block_size = header.block_size as usize;
+
+    for ch in 0..header.channels {
+        let extra_bit = match header.channel_assignment {
+            8 if ch == 1 => 1,  // left/side -> side has +1 bit
+            9 if ch == 0 => 1,  // right/side -> side has +1 bit
+            10 if ch == 1 => 1, // mid/side -> side has +1 bit
+            _ => 0,
+        };
+        let bps = (header.bits_per_sample as u8).saturating_add(extra_bit);
+        skip_subframe(&mut br, block_size, bps)?;
+    }
+
+    let footer_offset = br.align_to_byte()?;
+    let frame_end = footer_offset + 2;
+    if frame_end > bytes.len() {
+        return Err(RemuxError::CorruptContainer(
+            "Truncated FLAC frame footer CRC-16".into(),
+        ));
+    }
+    let stored_crc16 = read_be_u16(bytes, footer_offset).unwrap_or(0);
+    let computed_crc16 = flac_crc16(&bytes[offset..footer_offset]);
+    Ok((frame_end, stored_crc16 == computed_crc16))
+}
+
+fn scan_single_flac_frame(
     bytes: &[u8],
     offset: usize,
     stream_info: &FlacStreamInfo,
-) -> Result<DecodedFlacFrame, RemuxError> {
+) -> Result<(usize, FlacFrameHeader, bool), RemuxError> {
     let header = parse_flac_frame_header(bytes, offset, stream_info)?;
+    let (frame_end, crc_ok) = scan_single_flac_frame_with_header(bytes, offset, &header)?;
+    Ok((frame_end, header, crc_ok))
+}
+
+/// Parse and decode one complete FLAC frame starting at `offset`, returning
+/// `(frame_end_offset, header, per_channel_samples, crc_ok)`.
+fn decode_single_flac_frame_with_header(
+    bytes: &[u8],
+    offset: usize,
+    header: FlacFrameHeader,
+) -> Result<DecodedFlacFrame, RemuxError> {
     let mut br = BitReader::new(bytes, offset + header.header_len);
     let block_size = header.block_size as usize;
 
@@ -797,6 +1010,15 @@ fn decode_single_flac_frame(
     }
 
     Ok((frame_end, header, ch_samples, crc_ok))
+}
+
+fn decode_single_flac_frame(
+    bytes: &[u8],
+    offset: usize,
+    stream_info: &FlacStreamInfo,
+) -> Result<DecodedFlacFrame, RemuxError> {
+    let header = parse_flac_frame_header(bytes, offset, stream_info)?;
+    decode_single_flac_frame_with_header(bytes, offset, header)
 }
 
 // ---------------------------------------------------------------------------
@@ -922,8 +1144,8 @@ pub fn verify_flac_integrity_bytes(bytes: &[u8]) -> FlacIntegrityResult {
     let mut crc_mismatches: u32 = 0;
 
     while cursor < bytes.len() {
-        match decode_single_flac_frame(bytes, cursor, si) {
-            Ok((end, header, _, crc_ok)) => {
+        match scan_single_flac_frame(bytes, cursor, si) {
+            Ok((end, header, crc_ok)) => {
                 if !crc_ok {
                     crc_mismatches = crc_mismatches.saturating_add(1);
                 }
@@ -1209,6 +1431,162 @@ pub(crate) fn decode_wav_bytes_to_mono(bytes: &[u8]) -> Result<DecodedPcmMono, R
         .to_string(),
         total_samples_per_channel,
     })
+}
+
+pub(crate) struct AuditPcmWindows {
+    pub(crate) windows: Vec<Vec<f32>>,
+    pub(crate) sample_rate: u32,
+    pub(crate) bit_depth: u32,
+    pub(crate) container: String,
+    pub(crate) codec: String,
+    pub(crate) total_samples_per_channel: u64,
+}
+
+fn decode_flac_windows_for_audit<'a>(
+    stream_info: &FlacStreamInfo,
+    buffers: impl IntoIterator<Item = &'a [u8]>,
+    one_frame_per_buffer: bool,
+    window_len: usize,
+    select_offsets: impl FnOnce(usize) -> Vec<usize>,
+) -> Result<Option<AuditPcmWindows>, RemuxError> {
+    if stream_info.total_samples == 0 || window_len == 0 {
+        return Ok(None);
+    }
+    let declared_total = usize::try_from(stream_info.total_samples).map_err(|_| {
+        RemuxError::InvalidInput("FLAC sample count exceeds platform bounds".into())
+    })?;
+    let offsets = select_offsets(declared_total);
+    let mut windows: Vec<Vec<f32>> = offsets
+        .iter()
+        .map(|&start| {
+            let len = declared_total.saturating_sub(start).min(window_len);
+            vec![0.0f32; len]
+        })
+        .collect();
+
+    let scale = 1.0f32 / ((1i64 << (stream_info.bits_per_sample.saturating_sub(1))) as f32);
+    let mut first_active = 0usize;
+    let mut frame_start = 0usize;
+
+    for frames_bytes in buffers {
+        let mut cursor = 0usize;
+        while cursor < frames_bytes.len() {
+            let header = parse_flac_frame_header(frames_bytes, cursor, stream_info)?;
+            let n = header.block_size as usize;
+            let frame_end_sample = frame_start
+                .checked_add(n)
+                .ok_or_else(|| RemuxError::CorruptContainer("FLAC sample count overflow".into()))?;
+            if frame_end_sample > declared_total {
+                return Err(RemuxError::CorruptContainer(
+                    "Decoded FLAC exceeds the STREAMINFO sample count".into(),
+                ));
+            }
+            while first_active < offsets.len()
+                && offsets[first_active].saturating_add(windows[first_active].len()) <= frame_start
+            {
+                first_active += 1;
+            }
+            let overlaps = first_active < offsets.len() && offsets[first_active] < frame_end_sample;
+
+            let end = if overlaps {
+                let (end, _header, ch_samples, crc_ok) =
+                    decode_single_flac_frame_with_header(frames_bytes, cursor, header)?;
+                if !crc_ok {
+                    return Err(RemuxError::Decode(format!(
+                        "FLAC frame CRC-16 mismatch at byte offset {cursor}"
+                    )));
+                }
+                let ch_count = ch_samples.len().max(1) as f32;
+                for w_idx in first_active..offsets.len() {
+                    let w_start = offsets[w_idx];
+                    if w_start >= frame_end_sample {
+                        break;
+                    }
+                    let w_end = w_start + windows[w_idx].len();
+                    let copy_start = frame_start.max(w_start);
+                    let copy_end = frame_end_sample.min(w_end);
+                    for s in copy_start..copy_end {
+                        let f_i = s - frame_start;
+                        let mut sum = 0.0f32;
+                        for ch in &ch_samples {
+                            sum += (ch[f_i] as f32) * scale;
+                        }
+                        windows[w_idx][s - w_start] = sum / ch_count;
+                    }
+                }
+                end
+            } else {
+                let (end, crc_ok) =
+                    scan_single_flac_frame_with_header(frames_bytes, cursor, &header)?;
+                if !crc_ok {
+                    return Err(RemuxError::Decode(format!(
+                        "FLAC frame CRC-16 mismatch at byte offset {cursor}"
+                    )));
+                }
+                end
+            };
+
+            if one_frame_per_buffer && end != frames_bytes.len() {
+                return Err(RemuxError::Decode(
+                    "An MP4 sample must contain one complete FLAC frame".into(),
+                ));
+            }
+            frame_start = frame_end_sample;
+            cursor = end;
+        }
+    }
+
+    let total_samples_per_channel = frame_start as u64;
+    validate_total_samples(stream_info, total_samples_per_channel)?;
+    Ok(Some(AuditPcmWindows {
+        windows,
+        sample_rate: stream_info.sample_rate,
+        bit_depth: stream_info.bits_per_sample,
+        container: "Native FLAC".to_string(),
+        codec: "FLAC".to_string(),
+        total_samples_per_channel,
+    }))
+}
+
+/// Decode only the requested PCM windows from FLAC / fMP4-FLAC containers for acoustic audit.
+/// Returns `Ok(None)` when the container should fall back to `decode_audio_bytes_to_mono`
+/// (e.g., WAV or FLAC with unknown STREAMINFO `total_samples == 0`).
+pub(crate) fn decode_flac_audit_windows(
+    bytes: &[u8],
+    window_len: usize,
+    select_offsets: impl FnOnce(usize) -> Vec<usize>,
+) -> Result<Option<AuditPcmWindows>, RemuxError> {
+    if bytes.starts_with(b"fLaC") {
+        let parsed = parse_native_flac_headers(bytes)?;
+        return decode_flac_windows_for_audit(
+            &parsed.stream_info,
+            [&bytes[parsed.frames_offset..]],
+            false,
+            window_len,
+            select_offsets,
+        );
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Ok(None);
+    }
+    if is_mp4_container(bytes) {
+        let extracted = extract_flac_from_fmp4(bytes)?;
+        let Some(mut decoded) = decode_flac_windows_for_audit(
+            &extracted.stream_info,
+            extracted.frames,
+            true,
+            window_len,
+            select_offsets,
+        )?
+        else {
+            return Ok(None);
+        };
+        decoded.container = extracted.container_label;
+        return Ok(Some(decoded));
+    }
+    Err(RemuxError::UnsupportedFormat(
+        "Unsupported audio bitstream for pure-Rust PCM decoding".into(),
+    ))
 }
 
 /// Decode supported lossless container bytes (`Native FLAC`, `fMP4/DASH FLAC`, or `WAV`) to mono `f32` PCM.
@@ -1975,7 +2353,7 @@ pub fn remux_fmp4_to_flac_bytes(bytes: &[u8]) -> Result<(Vec<u8>, FlacRemuxResul
         let mut max_fs = 0u32;
 
         while cursor < frames_slice.len() {
-            let (end, header, _, crc_ok) = decode_single_flac_frame(frames_slice, cursor, &si)?;
+            let (end, header, crc_ok) = scan_single_flac_frame(frames_slice, cursor, &si)?;
             if !crc_ok {
                 return Err(RemuxError::CorruptContainer(format!(
                     "Native FLAC frame CRC-16 mismatch at byte offset {cursor}"
@@ -2044,7 +2422,7 @@ pub fn remux_fmp4_to_flac_bytes(bytes: &[u8]) -> Result<(Vec<u8>, FlacRemuxResul
     let mut first_header: Option<FlacFrameHeader> = None;
 
     for (idx, frame) in extracted.frames.iter().enumerate() {
-        let (end, header, _, crc_ok) = decode_single_flac_frame(frame, 0, &si).map_err(|e| {
+        let (end, header, crc_ok) = scan_single_flac_frame(frame, 0, &si).map_err(|e| {
             RemuxError::CorruptContainer(format!("Invalid FLAC frame #{idx} in fMP4 mdat: {e}"))
         })?;
         if end != frame.len() {

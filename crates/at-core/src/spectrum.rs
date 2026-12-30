@@ -307,6 +307,70 @@ fn validate_pcm(samples: &[f32], sample_rate: u32) -> Result<(), AuditError> {
     Ok(())
 }
 
+fn finalize_averaged_db_spectrum(power_accum: &[f64], window_count: usize) -> (Vec<f32>, f32) {
+    let window_count = window_count.max(1) as f64;
+    let mut db_bins = Vec::with_capacity(power_accum.len());
+    let mut max_db = -140.0f32;
+    for power in power_accum {
+        let avg_power = (*power / window_count).max(1e-18);
+        let db = (10.0 * avg_power.log10()) as f32;
+        if db.is_finite() && db > max_db {
+            max_db = db;
+        }
+        db_bins.push(db);
+    }
+    (db_bins, max_db)
+}
+
+fn compute_averaged_db_spectrum_from_windows(
+    windows: &[Vec<f32>],
+    sample_rate: u32,
+    fft_size: usize,
+) -> Result<(Vec<f32>, f32), AuditError> {
+    if sample_rate == 0 || windows.is_empty() || windows.iter().all(Vec::is_empty) {
+        return Err(AuditError::InvalidInput(
+            "samples must be non-empty with sample_rate > 0".into(),
+        ));
+    }
+    let mut planner = RealFftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(fft_size);
+    let window = hann_window(fft_size);
+    let window_sum: f32 = window.iter().sum::<f32>().max(1.0);
+    let norm_scale = 2.0 / f64::from(window_sum);
+    let bin_count = fft_size / 2 + 1;
+    let mut power_accum = vec![0.0f64; bin_count];
+    let mut input_buf = vec![0.0f32; fft_size];
+    let mut spectrum_buf = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
+
+    for samples in windows {
+        let available = samples.len().min(fft_size);
+        if available < fft_size {
+            input_buf.fill(0.0);
+        }
+        for i in 0..available {
+            let s = samples[i];
+            if !s.is_finite() || s.abs() > f32::MAX / AUDIT_FFT_SIZE as f32 {
+                return Err(AuditError::InvalidInput(
+                    "PCM sample is outside the FFT input range".into(),
+                ));
+            }
+            input_buf[i] = s * window[i];
+        }
+        fft.process_with_scratch(&mut input_buf, &mut spectrum_buf, &mut scratch)
+            .map_err(|e| AuditError::Decode(format!("fft failed: {e}")))?;
+        for (i, c) in spectrum_buf.iter().enumerate() {
+            let mag = f64::from(c.re).hypot(f64::from(c.im)) * norm_scale;
+            if !mag.is_finite() {
+                return Err(AuditError::InvalidInput("PCM caused FFT overflow".into()));
+            }
+            power_accum[i] += mag * mag;
+        }
+    }
+
+    Ok(finalize_averaged_db_spectrum(&power_accum, windows.len()))
+}
+
 fn compute_averaged_db_spectrum(
     samples: &[f32],
     sample_rate: u32,
@@ -325,8 +389,10 @@ fn compute_averaged_db_spectrum(
     let mut scratch = fft.make_scratch_vec();
 
     for &start in &offsets {
-        input_buf.fill(0.0);
         let available = (samples.len().saturating_sub(start)).min(fft_size);
+        if available < fft_size {
+            input_buf.fill(0.0);
+        }
         for i in 0..available {
             input_buf[i] = samples[start + i] * window[i];
         }
@@ -342,23 +408,12 @@ fn compute_averaged_db_spectrum(
         }
     }
 
-    let window_count = offsets.len().max(1) as f64;
-    let mut db_bins = Vec::with_capacity(bin_count);
-    let mut max_db = -140.0f32;
-    for power in &power_accum {
-        let avg_power = (*power / window_count).max(1e-18);
-        let db = (10.0 * avg_power.log10()) as f32;
-        if db.is_finite() && db > max_db {
-            max_db = db;
-        }
-        db_bins.push(db);
-    }
-    Ok((db_bins, max_db))
+    Ok(finalize_averaged_db_spectrum(&power_accum, offsets.len()))
 }
 
-/// Analyze decoded mono PCM samples directly against the acoustic cutoff/roll-off schema.
-pub fn analyze_acoustic_samples(
-    samples: &[f32],
+fn analyze_acoustic_spectrum(
+    db_bins: &[f32],
+    max_db: f32,
     sample_rate: u32,
     bit_depth: u32,
     bitrate_kbps: u32,
@@ -366,7 +421,6 @@ pub fn analyze_acoustic_samples(
     container: &str,
 ) -> Result<AcousticAuditReport, AuditError> {
     let nyquist_hz = sample_rate as f32 * 0.5;
-    let (db_bins, max_db) = compute_averaged_db_spectrum(samples, sample_rate, AUDIT_FFT_SIZE)?;
     if max_db < AUDIT_NOISE_FLOOR_DB {
         return Err(AuditError::InvalidInput(
             "PCM has no signal above the audit noise floor".into(),
@@ -480,29 +534,80 @@ pub fn analyze_acoustic_samples(
     })
 }
 
+/// Analyze decoded mono PCM samples directly against the acoustic cutoff/roll-off schema.
+pub fn analyze_acoustic_samples(
+    samples: &[f32],
+    sample_rate: u32,
+    bit_depth: u32,
+    bitrate_kbps: u32,
+    codec: &str,
+    container: &str,
+) -> Result<AcousticAuditReport, AuditError> {
+    let (db_bins, max_db) = compute_averaged_db_spectrum(samples, sample_rate, AUDIT_FFT_SIZE)?;
+    analyze_acoustic_spectrum(
+        &db_bins,
+        max_db,
+        sample_rate,
+        bit_depth,
+        bitrate_kbps,
+        codec,
+        container,
+    )
+}
+
+fn approx_bitrate_kbps(byte_len: usize, total_samples: u64, sample_rate: u32) -> u32 {
+    if total_samples > 0 && sample_rate > 0 {
+        let dur_s = total_samples as f64 / sample_rate as f64;
+        if dur_s > 0.0 {
+            ((byte_len as f64 * 8.0) / dur_s / 1000.0).round() as u32
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
 /// Audit encoded audio bytes by decoding PCM when lossless (FLAC / fMP4-FLAC / WAV)
 /// or classifying lossy containers from container/bitrate metadata.
 pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError> {
     if bytes.is_empty() {
         return Err(AuditError::InvalidInput("empty audio payload".into()));
     }
-    match crate::flac_remux::decode_audio_bytes_to_mono(bytes) {
-        Ok(pcm) => {
-            let approx_bitrate_kbps = if pcm.total_samples_per_channel > 0 && pcm.sample_rate > 0 {
-                let dur_s = pcm.total_samples_per_channel as f64 / pcm.sample_rate as f64;
-                if dur_s > 0.0 {
-                    ((bytes.len() as f64 * 8.0) / dur_s / 1000.0).round() as u32
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
+    let windowed = crate::flac_remux::decode_flac_audit_windows(bytes, AUDIT_FFT_SIZE, |total| {
+        select_window_offsets(total, AUDIT_FFT_SIZE, MAX_AUDIT_WINDOWS)
+    });
+    match windowed {
+        Ok(Some(audit_pcm)) => {
+            let bitrate = approx_bitrate_kbps(
+                bytes.len(),
+                audit_pcm.total_samples_per_channel,
+                audit_pcm.sample_rate,
+            );
+            let (db_bins, max_db) = compute_averaged_db_spectrum_from_windows(
+                &audit_pcm.windows,
+                audit_pcm.sample_rate,
+                AUDIT_FFT_SIZE,
+            )?;
+            analyze_acoustic_spectrum(
+                &db_bins,
+                max_db,
+                audit_pcm.sample_rate,
+                audit_pcm.bit_depth,
+                bitrate,
+                &audit_pcm.codec,
+                &audit_pcm.container,
+            )
+        }
+        Ok(None) => {
+            let pcm = crate::flac_remux::decode_audio_bytes_to_mono(bytes)?;
+            let bitrate =
+                approx_bitrate_kbps(bytes.len(), pcm.total_samples_per_channel, pcm.sample_rate);
             analyze_acoustic_samples(
                 &pcm.samples,
                 pcm.sample_rate,
                 pcm.bit_depth,
-                approx_bitrate_kbps,
+                bitrate,
                 &pcm.codec,
                 &pcm.container,
             )
@@ -728,6 +833,35 @@ pub fn summarize_file_audit_entries(entries: &[FileAuditEntry]) -> BatchAuditSum
     summarize_audit_iter(entries.iter().map(|entry| entry.report.as_ref()))
 }
 
+const MAX_BATCH_IN_FLIGHT_BYTES: u64 = 256 * 1024 * 1024;
+
+struct ByteBudgetGuard<'a> {
+    state: &'a (std::sync::Mutex<u64>, std::sync::Condvar),
+    bytes: u64,
+}
+
+impl Drop for ByteBudgetGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.state;
+        let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.bytes);
+        cvar.notify_all();
+    }
+}
+
+fn acquire_batch_budget<'a>(
+    state: &'a (std::sync::Mutex<u64>, std::sync::Condvar),
+    bytes: u64,
+) -> ByteBudgetGuard<'a> {
+    let (lock, cvar) = state;
+    let mut used = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *used > 0 && used.saturating_add(bytes) > MAX_BATCH_IN_FLIGHT_BYTES {
+        used = cvar.wait(used).unwrap_or_else(|e| e.into_inner());
+    }
+    *used = used.saturating_add(bytes);
+    ByteBudgetGuard { state, bytes }
+}
+
 fn run_batch_workers<P: AsRef<Path> + Sync>(
     paths: &[P],
     max_parallel: usize,
@@ -735,14 +869,17 @@ fn run_batch_workers<P: AsRef<Path> + Sync>(
     let mut results = vec![Err(String::new()); paths.len()];
     let workers = max_parallel.clamp(1, 4).min(paths.len());
     let jobs = std::sync::Mutex::new(paths.iter().zip(&mut results));
+    let budget = (std::sync::Mutex::new(0u64), std::sync::Condvar::new());
     let work = || loop {
         let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
         let Some((path, slot)) = job else { break };
-        *slot = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            audit_audio_file(path.as_ref())
-        }))
-        .map_err(|_| "Audio audit failed unexpectedly".to_string())
-        .and_then(|result| result.map_err(|error| error.to_string()));
+        let path_ref = path.as_ref();
+        let file_len = fs::metadata(path_ref).map(|m| m.len()).unwrap_or(0);
+        let _guard = acquire_batch_budget(&budget, file_len);
+        *slot =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| audit_audio_file(path_ref)))
+                .map_err(|_| "Audio audit failed unexpectedly".to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
     };
     std::thread::scope(|scope| {
         for _ in 1..workers {
@@ -903,8 +1040,10 @@ pub fn build_spectrogram_from_samples(
         };
         if previous_start != Some(start) {
             previous_start = Some(start);
-            input_buf.fill(0.0);
             let avail = (samples.len() - start).min(fft_size);
+            if avail < fft_size {
+                input_buf.fill(0.0);
+            }
             for i in 0..avail {
                 input_buf[i] = samples[start + i] * window[i];
             }
