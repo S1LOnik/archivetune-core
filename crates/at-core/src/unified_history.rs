@@ -420,7 +420,8 @@ fn merge_remote_history_with_keys(
         // Preserve exact earliest-index (`deduped.iter().position(...)`) tie-breaking.
         let mut best_pos: Option<usize> = None;
         if !item_keys.trimmed_source_id.is_empty()
-            && let Some(bucket) = by_source_id.get(&(item.source, item_keys.trimmed_source_id.clone()))
+            && let Some(bucket) =
+                by_source_id.get(&(item.source, item_keys.trimmed_source_id.clone()))
         {
             for &idx in bucket {
                 if best_pos.is_some_and(|b| idx >= b) {
@@ -651,9 +652,9 @@ pub fn aggregate_unified_stats(
                 && active_by_norm_title
                     .get(r_keys.norm_title.as_str())
                     .is_some_and(|bucket| {
-                        bucket
-                            .iter()
-                            .any(|&li| artists_match(&local_keys[li].norm_artist, &r_keys.norm_artist))
+                        bucket.iter().any(|&li| {
+                            artists_match(&local_keys[li].norm_artist, &r_keys.norm_artist)
+                        })
                     });
 
             if !source_id_overlap && !title_artist_overlap {
@@ -1370,7 +1371,10 @@ mod tests {
         assert_eq!(stats.total_plays as usize, expected_events.len());
         assert_eq!(
             stats.recent_plays,
-            expected_events.into_iter().take(MAX_RECENT_PLAYS).collect::<Vec<_>>()
+            expected_events
+                .into_iter()
+                .take(MAX_RECENT_PLAYS)
+                .collect::<Vec<_>>()
         );
     }
 

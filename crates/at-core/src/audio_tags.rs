@@ -1974,7 +1974,10 @@ fn read_exact_or_eof(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usi
     Ok(read_total)
 }
 
-fn read_stream_flac_headers(file: &mut fs::File, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+fn read_stream_flac_headers(
+    file: &mut fs::File,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::{Read as _, Seek as _, SeekFrom};
 
     file.seek(SeekFrom::Start(4))?;
@@ -2061,7 +2064,10 @@ fn read_stream_wav_headers(
         let id = &hdr[0..4];
         let chunk_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         let chunk_size_u64 = u64::from(chunk_size);
-        let Some(chunk_end) = pos.checked_add(8).and_then(|p| p.checked_add(chunk_size_u64)) else {
+        let Some(chunk_end) = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(chunk_size_u64))
+        else {
             return Ok(None);
         };
         let next_pos = chunk_end.saturating_add(chunk_size_u64 & 1);
@@ -3196,7 +3202,10 @@ mod round_trip_tests {
         fs::write(&flac_path, &raw_flac).unwrap();
         let written_meta = write_flac_metadata_file(&flac_path, &flac_spec).unwrap();
         let on_disk_flac = fs::read(&flac_path).unwrap();
-        assert_eq!(written_meta, read_audio_metadata_bytes(&on_disk_flac, Some("flac")));
+        assert_eq!(
+            written_meta,
+            read_audio_metadata_bytes(&on_disk_flac, Some("flac"))
+        );
         assert_eq!(
             read_audio_metadata_file(&flac_path).unwrap(),
             read_audio_metadata_bytes(&on_disk_flac, Some("flac"))

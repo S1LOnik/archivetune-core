@@ -1390,7 +1390,9 @@ impl FlacFrameReader {
         let remaining = self.buf.len() - self.cursor;
         if !self.eof && remaining < FLAC_STREAM_REFILL_THRESHOLD {
             self.compact();
-            let target = self.target_cap.max(self.buf.len() + FLAC_STREAM_REFILL_THRESHOLD);
+            let target = self
+                .target_cap
+                .max(self.buf.len() + FLAC_STREAM_REFILL_THRESHOLD);
             self.read_up_to(target)?;
         }
         Ok(self.cursor < self.buf.len())

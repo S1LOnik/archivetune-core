@@ -1857,10 +1857,7 @@ mod audit_and_spectrogram_tests {
         // 5. Empty & corrupt files preserve exact error variants
         let empty_path = dir.join("empty.flac");
         std::fs::write(&empty_path, b"").unwrap();
-        assert_eq!(
-            audit_audio_file(&empty_path),
-            audit_audio_bytes(b"")
-        );
+        assert_eq!(audit_audio_file(&empty_path), audit_audio_bytes(b""));
 
         let corrupt_ogg_path = dir.join("corrupt.ogg");
         let corrupt_ogg = b"OggSnotvalidopusorvorbis";
