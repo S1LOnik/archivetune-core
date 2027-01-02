@@ -555,7 +555,7 @@ pub fn analyze_acoustic_samples(
     )
 }
 
-fn approx_bitrate_kbps(byte_len: usize, total_samples: u64, sample_rate: u32) -> u32 {
+fn approx_bitrate_kbps(byte_len: u64, total_samples: u64, sample_rate: u32) -> u32 {
     if total_samples > 0 && sample_rate > 0 {
         let dur_s = total_samples as f64 / sample_rate as f64;
         if dur_s > 0.0 {
@@ -566,6 +566,77 @@ fn approx_bitrate_kbps(byte_len: usize, total_samples: u64, sample_rate: u32) ->
     } else {
         0
     }
+}
+
+fn is_lossy_audit_codec(codec: &str) -> bool {
+    matches!(
+        codec.to_ascii_uppercase().as_str(),
+        "OPUS" | "VORBIS" | "AAC" | "MP3" | "MPEG"
+    )
+}
+
+fn audit_from_lossy_metadata(
+    meta: crate::audio_tags::RichAudioMetadata,
+    decode_err: crate::flac_remux::RemuxError,
+) -> Result<AcousticAuditReport, AuditError> {
+    let upper_codec = meta.codec.to_ascii_uppercase();
+    if !is_lossy_audit_codec(&upper_codec) {
+        return Err(AuditError::Decode(decode_err.to_string()));
+    }
+    let sample_rate = if meta.sample_rate == 0 {
+        44_100
+    } else {
+        meta.sample_rate
+    };
+    let nyquist_hz = sample_rate as f32 * 0.5;
+    let bitrate = meta.average_bitrate_kbps;
+    let bitrate_description = if bitrate == 0 {
+        "bitrate unavailable".to_string()
+    } else {
+        format!("{bitrate} kbps")
+    };
+    let is_hq_lossy = bitrate == 0 || bitrate >= if upper_codec == "OPUS" { 128 } else { 192 };
+    let (verdict, cutoff_hz, confidence, reason) = if is_hq_lossy {
+        (
+            VERDICT_HIGH_QUALITY_LOSSY.to_string(),
+            nyquist_hz.min(20_000.0),
+            if bitrate == 0 { 0.45 } else { 0.82 },
+            format!(
+                "{} stream in {} ({bitrate_description}). Verdict and frequency metrics are estimated from metadata.",
+                meta.codec, meta.container
+            ),
+        )
+    } else {
+        (
+            VERDICT_SUSPECTED_TRANSCODE.to_string(),
+            15_500.0f32.min(nyquist_hz),
+            0.78,
+            format!(
+                "Low-bitrate {} stream ({bitrate_description}) in {}. Verdict and frequency metrics are estimated from metadata.",
+                meta.codec, meta.container
+            ),
+        )
+    };
+    let summary = format!(
+        "{verdict}: {} / {} ({bitrate_description})",
+        meta.container, meta.codec
+    );
+    Ok(AcousticAuditReport {
+        verdict,
+        cutoff_hz,
+        roll_off_hz: cutoff_hz,
+        nyquist_hz,
+        high_band_energy_ratio: 0.0,
+        sample_rate,
+        bit_depth: meta.bit_depth,
+        bitrate_kbps: bitrate,
+        codec: meta.codec,
+        container: meta.container,
+        is_true_lossless: false,
+        confidence,
+        reason,
+        summary,
+    })
 }
 
 /// Audit encoded audio bytes by decoding PCM when lossless (FLAC / fMP4-FLAC / WAV)
@@ -580,7 +651,7 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
     match windowed {
         Ok(Some(audit_pcm)) => {
             let bitrate = approx_bitrate_kbps(
-                bytes.len(),
+                bytes.len() as u64,
                 audit_pcm.total_samples_per_channel,
                 audit_pcm.sample_rate,
             );
@@ -601,8 +672,11 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
         }
         Ok(None) => {
             let pcm = crate::flac_remux::decode_audio_bytes_to_mono(bytes)?;
-            let bitrate =
-                approx_bitrate_kbps(bytes.len(), pcm.total_samples_per_channel, pcm.sample_rate);
+            let bitrate = approx_bitrate_kbps(
+                bytes.len() as u64,
+                pcm.total_samples_per_channel,
+                pcm.sample_rate,
+            );
             analyze_acoustic_samples(
                 &pcm.samples,
                 pcm.sample_rate,
@@ -614,76 +688,99 @@ pub fn audit_audio_bytes(bytes: &[u8]) -> Result<AcousticAuditReport, AuditError
         }
         Err(decode_err @ crate::flac_remux::RemuxError::UnsupportedFormat(_)) => {
             let meta = crate::audio_tags::read_audio_metadata_bytes(bytes, None);
-            let upper_codec = meta.codec.to_ascii_uppercase();
-            let is_lossy_container = matches!(
-                upper_codec.as_str(),
-                "OPUS" | "VORBIS" | "AAC" | "MP3" | "MPEG"
-            );
-            if !is_lossy_container {
-                return Err(AuditError::Decode(decode_err.to_string()));
-            }
-            let sample_rate = if meta.sample_rate == 0 {
-                44_100
-            } else {
-                meta.sample_rate
-            };
-            let nyquist_hz = sample_rate as f32 * 0.5;
-            let bitrate = meta.average_bitrate_kbps;
-            let bitrate_description = if bitrate == 0 {
-                "bitrate unavailable".to_string()
-            } else {
-                format!("{bitrate} kbps")
-            };
-            let is_hq_lossy =
-                bitrate == 0 || bitrate >= if upper_codec == "OPUS" { 128 } else { 192 };
-            let (verdict, cutoff_hz, confidence, reason) = if is_hq_lossy {
-                (
-                    VERDICT_HIGH_QUALITY_LOSSY.to_string(),
-                    nyquist_hz.min(20_000.0),
-                    if bitrate == 0 { 0.45 } else { 0.82 },
-                    format!(
-                        "{} stream in {} ({bitrate_description}). Verdict and frequency metrics are estimated from metadata.",
-                        meta.codec, meta.container
-                    ),
-                )
-            } else {
-                (
-                    VERDICT_SUSPECTED_TRANSCODE.to_string(),
-                    15_500.0f32.min(nyquist_hz),
-                    0.78,
-                    format!(
-                        "Low-bitrate {} stream ({bitrate_description}) in {}. Verdict and frequency metrics are estimated from metadata.",
-                        meta.codec, meta.container
-                    ),
-                )
-            };
-            let summary = format!(
-                "{verdict}: {} / {} ({bitrate_description})",
-                meta.container, meta.codec
-            );
-            Ok(AcousticAuditReport {
-                verdict,
-                cutoff_hz,
-                roll_off_hz: cutoff_hz,
-                nyquist_hz,
-                high_band_energy_ratio: 0.0,
-                sample_rate,
-                bit_depth: meta.bit_depth,
-                bitrate_kbps: bitrate,
-                codec: meta.codec,
-                container: meta.container,
-                is_true_lossless: false,
-                confidence,
-                reason,
-                summary,
-            })
+            audit_from_lossy_metadata(meta, decode_err)
         }
         Err(err) => Err(err.into()),
     }
 }
 
 /// Audit an audio file on disk and return `AcousticAuditReport`.
+///
+/// Uses streaming seek/windowed I/O for native FLAC, WAV, and lossy containers
+/// (MP3, Ogg, Opus, AAC) to avoid loading entire files into memory, falling back
+/// to bounded reads for fMP4-FLAC or streams without header sample counts.
 pub fn audit_audio_file(path: &Path) -> Result<AcousticAuditReport, AuditError> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path)
+        .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let file_size = file
+        .metadata()
+        .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?
+        .len();
+    if file_size == 0 {
+        return Err(AuditError::InvalidInput("empty audio payload".into()));
+    }
+
+    let mut magic = [0u8; 12];
+    let mut magic_len = 0usize;
+    while magic_len < magic.len() {
+        let n = file
+            .read(&mut magic[magic_len..])
+            .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        magic_len += n;
+    }
+    let head = &magic[..magic_len];
+    drop(file);
+
+    let is_native_flac = head.starts_with(b"fLaC");
+    let is_wav = head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE";
+    if is_native_flac || is_wav {
+        match crate::flac_remux::decode_flac_audit_windows_file(path, AUDIT_FFT_SIZE, |total| {
+            select_window_offsets(total, AUDIT_FFT_SIZE, MAX_AUDIT_WINDOWS)
+        }) {
+            Ok(Some(audit_pcm)) => {
+                let bitrate = approx_bitrate_kbps(
+                    file_size,
+                    audit_pcm.total_samples_per_channel,
+                    audit_pcm.sample_rate,
+                );
+                let (db_bins, max_db) = compute_averaged_db_spectrum_from_windows(
+                    &audit_pcm.windows,
+                    audit_pcm.sample_rate,
+                    AUDIT_FFT_SIZE,
+                )?;
+                return analyze_acoustic_spectrum(
+                    &db_bins,
+                    max_db,
+                    audit_pcm.sample_rate,
+                    audit_pcm.bit_depth,
+                    bitrate,
+                    &audit_pcm.codec,
+                    &audit_pcm.container,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => return Err(err.into()),
+        }
+    } else if head.starts_with(b"OggS")
+        || head.starts_with(b"ID3")
+        || crate::audio_tags::looks_like_mpeg_sync(head)
+    {
+        let meta = crate::audio_tags::read_audio_metadata_file_with_ext(path, None)
+            .map_err(|e| AuditError::Io(e.to_string()))?;
+        return audit_from_lossy_metadata(
+            meta,
+            crate::flac_remux::RemuxError::UnsupportedFormat(
+                "Unsupported audio bitstream for pure-Rust PCM decoding".into(),
+            ),
+        );
+    } else if head.len() >= 8 && &head[4..8] == b"ftyp" {
+        let meta = crate::audio_tags::read_audio_metadata_file_with_ext(path, None)
+            .map_err(|e| AuditError::Io(e.to_string()))?;
+        if is_lossy_audit_codec(&meta.codec) {
+            return audit_from_lossy_metadata(
+                meta,
+                crate::flac_remux::RemuxError::UnsupportedFormat(
+                    "Unsupported audio bitstream for pure-Rust PCM decoding".into(),
+                ),
+            );
+        }
+    }
+
     let bytes = crate::audio_tags::read_file_bounded(path, crate::audio_tags::MAX_AUDIO_FILE_BYTES)
         .map_err(|e| AuditError::Io(format!("failed to read {}: {e}", path.display())))?;
     audit_audio_bytes(&bytes)
@@ -1641,6 +1738,137 @@ mod audit_and_spectrogram_tests {
         assert!(full.summary.min_cutoff_hz.is_some());
         assert!(full.summary.max_cutoff_hz.is_some());
         assert!(full.summary.median_cutoff_hz.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_audit_audio_file_matches_audit_audio_bytes_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "at_core_stream_audit_parity_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Multi-window native FLAC (~2.5s @ 44.1kHz so windowed path runs)
+        let flac_samples: Vec<i16> = synth_sine_mix(
+            44_100,
+            2.5,
+            &[(440.0, 0.3), (8_000.0, 0.25), (20_200.0, 0.25)],
+        )
+        .into_iter()
+        .map(|s| (s * 32_767.0) as i16)
+        .collect();
+        let flac_bytes = build_native_flac_from_i16(&flac_samples, 44_100, 1024);
+        let flac_path = dir.join("track.flac");
+        std::fs::write(&flac_path, &flac_bytes).unwrap();
+        assert_eq!(
+            audit_audio_file(&flac_path).unwrap(),
+            audit_audio_bytes(&flac_bytes).unwrap()
+        );
+
+        // 2. Multi-window stereo 16-bit PCM WAV (~2.5s @ 48kHz)
+        let wav_mono = synth_sine_mix(48_000, 2.5, &[(440.0, 0.3), (22_000.0, 0.25)]);
+        let mut wav_data = Vec::with_capacity(wav_mono.len() * 4);
+        for s in wav_mono {
+            let sample = (s * 32_767.0) as i16;
+            wav_data.extend_from_slice(&sample.to_le_bytes());
+            wav_data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav_bytes = Vec::new();
+        wav_bytes.extend_from_slice(b"RIFF");
+        wav_bytes.extend_from_slice(&(36u32 + wav_data.len() as u32).to_le_bytes());
+        wav_bytes.extend_from_slice(b"WAVE");
+        wav_bytes.extend_from_slice(b"fmt ");
+        wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav_bytes.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav_bytes.extend_from_slice(&48_000u32.to_le_bytes());
+        wav_bytes.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav_bytes.extend_from_slice(&4u16.to_le_bytes());
+        wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+        wav_bytes.extend_from_slice(b"data");
+        wav_bytes.extend_from_slice(&(wav_data.len() as u32).to_le_bytes());
+        wav_bytes.extend_from_slice(&wav_data);
+        let wav_path = dir.join("track.wav");
+        std::fs::write(&wav_path, &wav_bytes).unwrap();
+        assert_eq!(
+            audit_audio_file(&wav_path).unwrap(),
+            audit_audio_bytes(&wav_bytes).unwrap()
+        );
+
+        // 3. Raw CBR MP3 (320 kbps @ 44.1kHz, 128 KiB)
+        let mut mp3_frame = vec![0u8; 1044];
+        mp3_frame[..4].copy_from_slice(&[0xFF, 0xFB, 0xE0, 0x00]);
+        let mp3_bytes = mp3_frame.repeat(128);
+        let mp3_path = dir.join("track.mp3");
+        std::fs::write(&mp3_path, &mp3_bytes).unwrap();
+        assert_eq!(
+            audit_audio_file(&mp3_path).unwrap(),
+            audit_audio_bytes(&mp3_bytes).unwrap()
+        );
+
+        // 4. Ogg Opus (> 128 KiB so tail granule seek is exercised)
+        let make_ogg_page = |granule: u64, seq: u32, payload: &[u8]| -> Vec<u8> {
+            let mut segs = Vec::new();
+            let mut rem = payload.len();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            let mut page = Vec::with_capacity(27 + segs.len() + payload.len());
+            page.extend_from_slice(b"OggS");
+            page.push(0);
+            page.push(0);
+            page.extend_from_slice(&granule.to_le_bytes());
+            page.extend_from_slice(&1u32.to_le_bytes());
+            page.extend_from_slice(&seq.to_le_bytes());
+            page.extend_from_slice(&0u32.to_le_bytes());
+            page.push(segs.len() as u8);
+            page.extend_from_slice(&segs);
+            page.extend_from_slice(payload);
+            page
+        };
+        let mut opus_head = Vec::new();
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1);
+        opus_head.push(2);
+        opus_head.extend_from_slice(&312u16.to_le_bytes());
+        opus_head.extend_from_slice(&48_000u32.to_le_bytes());
+        opus_head.extend_from_slice(&0u16.to_le_bytes());
+        opus_head.push(0);
+        let mut ogg_bytes = make_ogg_page(0, 0, &opus_head);
+        for seq in 1..=25u32 {
+            ogg_bytes.extend_from_slice(&make_ogg_page(
+                u64::from(seq) * 48_000,
+                seq,
+                &vec![0x55u8; 6_000],
+            ));
+        }
+        let ogg_path = dir.join("track.opus");
+        std::fs::write(&ogg_path, &ogg_bytes).unwrap();
+        assert_eq!(
+            audit_audio_file(&ogg_path).unwrap(),
+            audit_audio_bytes(&ogg_bytes).unwrap()
+        );
+
+        // 5. Empty & corrupt files preserve exact error variants
+        let empty_path = dir.join("empty.flac");
+        std::fs::write(&empty_path, b"").unwrap();
+        assert_eq!(
+            audit_audio_file(&empty_path),
+            audit_audio_bytes(b"")
+        );
+
+        let corrupt_ogg_path = dir.join("corrupt.ogg");
+        let corrupt_ogg = b"OggSnotvalidopusorvorbis";
+        std::fs::write(&corrupt_ogg_path, corrupt_ogg).unwrap();
+        assert_eq!(
+            audit_audio_file(&corrupt_ogg_path),
+            audit_audio_bytes(corrupt_ogg)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

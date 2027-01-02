@@ -44,6 +44,10 @@ pub struct AudioTagMetadata {
 /// Parses embedded container metadata, artwork bounds, and audio stream properties
 /// directly from container bytes (ID3v2/MP3, FLAC, Ogg Vorbis/Opus, MP4/M4A, WAV).
 pub fn parse_audio_tags(data: &[u8]) -> Option<AudioTagMetadata> {
+    parse_audio_tags_with_size(data, data.len() as u64)
+}
+
+fn parse_audio_tags_with_size(data: &[u8], actual_file_size: u64) -> Option<AudioTagMetadata> {
     if data.len() < 12 {
         return None;
     }
@@ -60,10 +64,10 @@ pub fn parse_audio_tags(data: &[u8]) -> Option<AudioTagMetadata> {
         return parse_mp4(data);
     }
     if data.starts_with(b"ID3") {
-        return parse_mp3_with_id3(data);
+        return parse_mp3_with_id3_with_size(data, actual_file_size);
     }
     if looks_like_mpeg_sync(data) {
-        return parse_mpeg_audio_only(data, 0);
+        return parse_mpeg_audio_only_with_size(data, 0, actual_file_size);
     }
     None
 }
@@ -232,6 +236,10 @@ fn skip_encoded_nul(encoding: u8, bytes: &[u8]) -> usize {
 }
 
 fn parse_mp3_with_id3(data: &[u8]) -> Option<AudioTagMetadata> {
+    parse_mp3_with_id3_with_size(data, data.len() as u64)
+}
+
+fn parse_mp3_with_id3_with_size(data: &[u8], actual_file_size: u64) -> Option<AudioTagMetadata> {
     if data.len() < 10 || &data[0..3] != b"ID3" {
         return None;
     }
@@ -320,7 +328,7 @@ fn parse_mp3_with_id3(data: &[u8]) -> Option<AudioTagMetadata> {
         }
     }
 
-    if let Some(mpeg) = parse_mpeg_audio_only(data, payload_end) {
+    if let Some(mpeg) = parse_mpeg_audio_only_with_size(data, payload_end, actual_file_size) {
         if meta.duration_ms.is_none() {
             meta.duration_ms = mpeg.duration_ms;
         }
@@ -486,7 +494,7 @@ fn locate_id3_picture(frame_id: &str, content: &[u8]) -> Option<(usize, usize, S
     }
 }
 
-fn looks_like_mpeg_sync(data: &[u8]) -> bool {
+pub(crate) fn looks_like_mpeg_sync(data: &[u8]) -> bool {
     data.len() >= 4 && data[0] == 0xFF && (data[1] & 0xE0) == 0xE0
 }
 
@@ -535,7 +543,11 @@ fn mpeg_bitrate_kbps(version_bits: u8, layer: u8, br_bits: u8) -> Option<i32> {
     }
 }
 
-fn parse_mpeg_audio_only(data: &[u8], start_offset: usize) -> Option<AudioTagMetadata> {
+fn parse_mpeg_audio_only_with_size(
+    data: &[u8],
+    start_offset: usize,
+    actual_file_size: u64,
+) -> Option<AudioTagMetadata> {
     let search_limit = start_offset
         .saturating_add(8192)
         .min(data.len().checked_sub(4)?);
@@ -593,8 +605,10 @@ fn parse_mpeg_audio_only(data: &[u8], start_offset: usize) -> Option<AudioTagMet
     }
 
     if duration_ms.is_none() && bitrate_kbps > 0 {
-        let payload_bytes = data.len().saturating_sub(off) as i64;
-        duration_ms = Some((payload_bytes * 8) / (bitrate_kbps as i64));
+        let payload_bytes = actual_file_size.saturating_sub(off as u64);
+        duration_ms = Some(
+            ((u128::from(payload_bytes) * 8) / (bitrate_kbps as u128)).min(i64::MAX as u128) as i64,
+        );
     }
 
     Some(AudioTagMetadata {
@@ -1738,7 +1752,15 @@ fn map_container_and_codec(
 
 /// Extract full `RichAudioMetadata` from container bytes (`extension` optional for lyrics fallback).
 pub fn read_audio_metadata_bytes(data: &[u8], extension: Option<&str>) -> RichAudioMetadata {
-    let base = parse_audio_tags(data).unwrap_or_default();
+    read_audio_metadata_bytes_with_size(data, extension, data.len() as u64)
+}
+
+fn read_audio_metadata_bytes_with_size(
+    data: &[u8],
+    extension: Option<&str>,
+    actual_file_size: u64,
+) -> RichAudioMetadata {
+    let base = parse_audio_tags_with_size(data, actual_file_size).unwrap_or_default();
     let mut extra = ExtraTags::default();
     if data.starts_with(b"fLaC") {
         scan_flac_extra_blocks(data, &mut extra);
@@ -1770,7 +1792,7 @@ pub fn read_audio_metadata_bytes(data: &[u8], extension: Option<&str>) -> RichAu
         }
     }
 
-    let file_size_bytes = data.len() as u64;
+    let file_size_bytes = actual_file_size;
     let average_bitrate_kbps = if let Some(b) = base.bitrate_kbps.filter(|&v| v > 0) {
         b as u32
     } else if let Some(kbps) =
@@ -1931,16 +1953,468 @@ pub fn extract_cover_art(data: &[u8]) -> Option<CoverArtData> {
     })
 }
 
-/// Read full `RichAudioMetadata` from a file path on disk.
+/// Maximum container metadata bytes buffered in memory during streaming file inspection (32 MiB).
+const MAX_STREAM_METADATA_BYTES: usize = 32 * 1024 * 1024;
+/// Extra MPEG bytes read after an ID3v2 tag (or file start) to locate the first frame + Xing header.
+const MPEG_HEADER_SCAN_BYTES: usize = 8 * 1024 + 128;
+/// Tail window scanned in Ogg files to locate the final `OggS` page granule position.
+const OGG_TAIL_SCAN_BYTES: u64 = 65_536;
+
+fn read_exact_or_eof(file: &mut fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read as _;
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(read_total)
+}
+
+fn read_stream_flac_headers(file: &mut fs::File, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    file.seek(SeekFrom::Start(4))?;
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(b"fLaC");
+
+    loop {
+        let mut hdr = [0u8; 4];
+        let n = read_exact_or_eof(file, &mut hdr)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&hdr[..n]);
+        if n < 4 {
+            break;
+        }
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+        if out.len().saturating_add(block_len) > max_bytes {
+            return Ok(None);
+        }
+        let prev_len = out.len();
+        file.take(block_len as u64).read_to_end(&mut out)?;
+        if out.len() - prev_len < block_len || is_last {
+            break;
+        }
+    }
+    Ok(Some(out))
+}
+
+fn read_stream_flac_artwork(file: &mut fs::File) -> std::io::Result<Option<CoverArtData>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    file.seek(SeekFrom::Start(4))?;
+    loop {
+        let mut hdr = [0u8; 4];
+        let n = read_exact_or_eof(file, &mut hdr)?;
+        if n < 4 {
+            return Ok(None);
+        }
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let block_len = ((hdr[1] as usize) << 16) | ((hdr[2] as usize) << 8) | (hdr[3] as usize);
+        if block_type == 6 && block_len <= MAX_FLAC_METADATA_BLOCK {
+            let mut synthetic = Vec::with_capacity(8 + block_len);
+            synthetic.extend_from_slice(b"fLaC");
+            synthetic.push(0x80 | 6);
+            synthetic.extend_from_slice(&hdr[1..4]);
+            let prev = synthetic.len();
+            file.take(block_len as u64).read_to_end(&mut synthetic)?;
+            if synthetic.len() - prev < block_len {
+                return Ok(None);
+            }
+            if let Some(cover) = extract_cover_art(&synthetic) {
+                return Ok(Some(cover));
+            }
+        } else {
+            file.seek(SeekFrom::Current(block_len as i64))?;
+        }
+        if is_last {
+            return Ok(None);
+        }
+    }
+}
+
+fn read_stream_wav_headers(
+    file: &mut fs::File,
+    file_size: u64,
+    magic: &[u8; 12],
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(magic);
+    file.seek(SeekFrom::Start(12))?;
+    let mut pos = 12u64;
+    let mut data_chunk_len: Option<u32> = None;
+
+    while pos.saturating_add(8) <= file_size {
+        let mut hdr = [0u8; 8];
+        if read_exact_or_eof(file, &mut hdr)? < 8 {
+            break;
+        }
+        let id = &hdr[0..4];
+        let chunk_size = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let chunk_size_u64 = u64::from(chunk_size);
+        let Some(chunk_end) = pos.checked_add(8).and_then(|p| p.checked_add(chunk_size_u64)) else {
+            return Ok(None);
+        };
+        let next_pos = chunk_end.saturating_add(chunk_size_u64 & 1);
+
+        if id == b"data" {
+            data_chunk_len = Some(chunk_size);
+            if chunk_end > file_size {
+                break;
+            }
+            pos = next_pos;
+            if pos < file_size {
+                file.seek(SeekFrom::Start(pos))?;
+            }
+            continue;
+        }
+
+        if chunk_end > file_size {
+            // Preserve `parse_wav`'s truncated-chunk rejection parity.
+            out.extend_from_slice(&hdr);
+            return Ok(Some(out));
+        }
+
+        let want_chunk = id == b"fmt " || id == b"LIST" || id == b"id3 " || id == b"ID3 ";
+        if want_chunk {
+            let chunk_size_usize = chunk_size as usize;
+            let pad = chunk_size_usize & 1;
+            if out
+                .len()
+                .saturating_add(8)
+                .saturating_add(chunk_size_usize)
+                .saturating_add(pad)
+                > MAX_STREAM_METADATA_BYTES
+            {
+                return Ok(None);
+            }
+            out.extend_from_slice(&hdr);
+            let prev = out.len();
+            file.take(chunk_size_u64).read_to_end(&mut out)?;
+            if out.len() - prev < chunk_size_usize {
+                return Ok(None);
+            }
+            if pad == 1 {
+                if next_pos <= file_size {
+                    let mut pad_byte = [0u8; 1];
+                    if read_exact_or_eof(file, &mut pad_byte)? == 1 {
+                        out.push(pad_byte[0]);
+                    }
+                } else {
+                    out.push(0);
+                }
+            }
+            pos = next_pos;
+        } else {
+            pos = next_pos;
+            if pos < file_size {
+                file.seek(SeekFrom::Start(pos))?;
+            }
+        }
+    }
+
+    if let Some(dlen) = data_chunk_len {
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&dlen.to_le_bytes());
+    }
+    Ok(Some(out))
+}
+
+fn read_stream_ogg_headers_and_tail(
+    file: &mut fs::File,
+    file_size: u64,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut out = Vec::with_capacity(8192);
+    let mut pos = 0u64;
+    let mut page_count = 0usize;
+
+    while page_count < 8 && pos.saturating_add(27) <= file_size {
+        let mut hdr = [0u8; 27];
+        if read_exact_or_eof(file, &mut hdr)? < 27 || &hdr[0..4] != b"OggS" {
+            break;
+        }
+        let seg_count = hdr[26] as usize;
+        let mut segs = vec![0u8; seg_count];
+        if read_exact_or_eof(file, &mut segs)? < seg_count {
+            break;
+        }
+        let body_len: usize = segs.iter().map(|&s| s as usize).sum();
+        let page_total = 27usize.saturating_add(seg_count).saturating_add(body_len);
+        if pos.saturating_add(page_total as u64) > file_size {
+            break;
+        }
+        if out.len().saturating_add(page_total) > MAX_STREAM_METADATA_BYTES {
+            return Ok(None);
+        }
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&segs);
+        let prev = out.len();
+        file.take(body_len as u64).read_to_end(&mut out)?;
+        if out.len() - prev < body_len {
+            break;
+        }
+        pos = pos.saturating_add(page_total as u64);
+        page_count += 1;
+    }
+
+    let tail_start = file_size.saturating_sub(OGG_TAIL_SCAN_BYTES);
+    if tail_start <= pos {
+        let remaining = file_size.saturating_sub(pos);
+        if out.len().saturating_add(remaining as usize) > MAX_STREAM_METADATA_BYTES {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(pos))?;
+        file.take(remaining).read_to_end(&mut out)?;
+    } else {
+        // Non-OggS separator terminates prefix header scans while keeping the exact 64 KiB tail aligned.
+        out.extend_from_slice(&[0u8; 4]);
+        let tail_len = file_size - tail_start;
+        if out.len().saturating_add(tail_len as usize) > MAX_STREAM_METADATA_BYTES {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(tail_start))?;
+        file.take(tail_len).read_to_end(&mut out)?;
+    }
+
+    Ok(Some(out))
+}
+
+fn read_stream_mp4_headers(
+    file: &mut fs::File,
+    file_size: u64,
+    need_frag_marker: bool,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut out = Vec::with_capacity(8192);
+    let mut pos = 0u64;
+    let mut has_ftyp = false;
+    let mut has_moov = false;
+    let mut has_frag_marker = false;
+
+    while pos.saturating_add(8) <= file_size {
+        file.seek(SeekFrom::Start(pos))?;
+        let mut hdr = [0u8; 8];
+        if read_exact_or_eof(file, &mut hdr)? < 8 {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_len) = if size32 == 1 {
+            if pos.saturating_add(16) > file_size {
+                return Ok(None);
+            }
+            let mut ext = [0u8; 8];
+            if read_exact_or_eof(file, &mut ext)? < 8 {
+                return Ok(None);
+            }
+            (u64::from_be_bytes(ext), 16u64)
+        } else if size32 == 0 {
+            (file_size - pos, 8u64)
+        } else {
+            (u64::from(size32), 8u64)
+        };
+
+        if box_size < header_len || pos.saturating_add(box_size) > file_size {
+            return Ok(None);
+        }
+
+        if &box_type == b"ftyp" || &box_type == b"moov" {
+            let Ok(box_size_usize) = usize::try_from(box_size) else {
+                return Ok(None);
+            };
+            if out.len().saturating_add(box_size_usize) > MAX_STREAM_METADATA_BYTES {
+                return Ok(None);
+            }
+            file.seek(SeekFrom::Start(pos))?;
+            let prev = out.len();
+            file.take(box_size).read_to_end(&mut out)?;
+            if out.len() - prev < box_size_usize {
+                return Ok(None);
+            }
+            if &box_type == b"ftyp" {
+                has_ftyp = true;
+            } else {
+                has_moov = true;
+            }
+        } else if need_frag_marker
+            && !has_frag_marker
+            && (&box_type == b"moof" || &box_type == b"sidx" || &box_type == b"styp")
+        {
+            out.extend_from_slice(&8u32.to_be_bytes());
+            out.extend_from_slice(&box_type);
+            has_frag_marker = true;
+        }
+
+        pos = pos.saturating_add(box_size);
+        if has_ftyp && has_moov && (!need_frag_marker || has_frag_marker) {
+            break;
+        }
+    }
+
+    if !has_ftyp {
+        return Ok(None);
+    }
+    Ok(Some(out))
+}
+
+fn read_stream_metadata_bytes(
+    file: &mut fs::File,
+    file_size: u64,
+    magic: &[u8; 12],
+) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    if magic.starts_with(b"fLaC") {
+        return read_stream_flac_headers(file, MAX_STREAM_METADATA_BYTES);
+    }
+    if magic.starts_with(b"ID3") {
+        let Some(tag_size) = decode_syncsafe_u32(&magic[6..10]) else {
+            return Ok(None);
+        };
+        let want = (10u64)
+            .saturating_add(u64::from(tag_size))
+            .saturating_add(MPEG_HEADER_SCAN_BYTES as u64)
+            .min(file_size);
+        let Ok(want_usize) = usize::try_from(want) else {
+            return Ok(None);
+        };
+        if want_usize > MAX_STREAM_METADATA_BYTES {
+            return Ok(None);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut buf = Vec::with_capacity(want_usize);
+        file.take(want).read_to_end(&mut buf)?;
+        return Ok(Some(buf));
+    }
+    if looks_like_mpeg_sync(magic) {
+        let want = (MPEG_HEADER_SCAN_BYTES as u64).min(file_size);
+        file.seek(SeekFrom::Start(0))?;
+        let mut buf = Vec::with_capacity(want as usize);
+        file.take(want).read_to_end(&mut buf)?;
+        return Ok(Some(buf));
+    }
+    if magic.starts_with(b"RIFF") && &magic[8..12] == b"WAVE" {
+        return read_stream_wav_headers(file, file_size, magic);
+    }
+    if magic.starts_with(b"OggS") {
+        return read_stream_ogg_headers_and_tail(file, file_size);
+    }
+    if &magic[4..8] == b"ftyp" {
+        return read_stream_mp4_headers(file, file_size, true);
+    }
+    Ok(None)
+}
+
+/// Read full `RichAudioMetadata` from a file path on disk using streaming seek I/O.
 pub fn read_audio_metadata_file(path: &Path) -> Result<RichAudioMetadata, MetadataError> {
+    let ext = path.extension().and_then(|s| s.to_str());
+    read_audio_metadata_file_with_ext(path, ext)
+}
+
+pub(crate) fn read_audio_metadata_file_with_ext(
+    path: &Path,
+    ext: Option<&str>,
+) -> Result<RichAudioMetadata, MetadataError> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let file_size = file
+        .metadata()
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?
+        .len();
+
+    let mut magic = [0u8; 12];
+    let magic_len = read_exact_or_eof(&mut file, &mut magic)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    if magic_len < 12 {
+        return Ok(read_audio_metadata_bytes_with_size(
+            &magic[..magic_len],
+            ext,
+            file_size,
+        ));
+    }
+
+    if let Some(header_bytes) = read_stream_metadata_bytes(&mut file, file_size, &magic)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?
+    {
+        return Ok(read_audio_metadata_bytes_with_size(
+            &header_bytes,
+            ext,
+            file_size,
+        ));
+    }
+
+    drop(file);
     let bytes = read_file_bounded(path, MAX_AUDIO_FILE_BYTES)
         .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
-    let ext = path.extension().and_then(|s| s.to_str());
     Ok(read_audio_metadata_bytes(&bytes, ext))
 }
 
-/// Read embedded cover artwork from an audio file on disk using bounded I/O.
+/// Read embedded cover artwork from an audio file on disk using streaming seek I/O.
 pub fn read_artwork_file(path: &Path) -> Result<Option<CoverArtData>, MetadataError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut file = fs::File::open(path)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    let file_size = file
+        .metadata()
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?
+        .len();
+
+    let mut magic = [0u8; 12];
+    let magic_len = read_exact_or_eof(&mut file, &mut magic)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    if magic_len < 12 {
+        return Ok(None);
+    }
+
+    if magic.starts_with(b"fLaC") {
+        return read_stream_flac_artwork(&mut file)
+            .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())));
+    }
+    if magic.starts_with(b"ID3") {
+        if let Some(tag_size) = decode_syncsafe_u32(&magic[6..10]) {
+            let want = (10u64).saturating_add(u64::from(tag_size)).min(file_size);
+            if let Ok(want_usize) = usize::try_from(want)
+                && want_usize <= MAX_STREAM_METADATA_BYTES
+            {
+                file.seek(SeekFrom::Start(0)).map_err(|e| {
+                    MetadataError::Io(format!("failed to read {}: {e}", path.display()))
+                })?;
+                let mut buf = Vec::with_capacity(want_usize);
+                file.take(want).read_to_end(&mut buf).map_err(|e| {
+                    MetadataError::Io(format!("failed to read {}: {e}", path.display()))
+                })?;
+                return Ok(extract_cover_art(&buf));
+            }
+        }
+    } else if &magic[4..8] == b"ftyp" {
+        if let Some(header_bytes) = read_stream_mp4_headers(&mut file, file_size, false)
+            .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?
+        {
+            return Ok(extract_cover_art(&header_bytes));
+        }
+    } else if (magic.starts_with(b"RIFF") && &magic[8..12] == b"WAVE")
+        || magic.starts_with(b"OggS")
+        || looks_like_mpeg_sync(&magic)
+    {
+        return Ok(None);
+    }
+
+    drop(file);
     let bytes = read_file_bounded(path, MAX_AUDIO_FILE_BYTES)
         .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
     Ok(extract_cover_art(&bytes))
@@ -2022,12 +2496,10 @@ fn write_flac_block(out: &mut Vec<u8>, block_type: u8, is_last: bool, payload: &
     out.extend_from_slice(payload);
 }
 
-/// Losslessly rewrite Vorbis Comments and `PICTURE` metadata blocks in native `.flac` bytes,
-/// preserving `STREAMINFO`, `SEEKTABLE`, `CUESHEET`, and raw audio frames byte-for-byte.
-pub fn write_flac_metadata_bytes<'a>(
+fn build_updated_flac_header_bytes<'a>(
     data: &'a [u8],
     spec: &'a FlacMetadataWriteSpec,
-) -> Result<Vec<u8>, MetadataError> {
+) -> Result<(Vec<u8>, usize), MetadataError> {
     let parsed =
         parse_native_flac_headers(data).map_err(|e| MetadataError::InvalidFlac(e.to_string()))?;
     let mut blocks: Vec<(u8, Cow<'_, [u8]>)> = vec![(0, Cow::Borrowed(&data[8..42]))];
@@ -2140,7 +2612,17 @@ pub fn write_flac_metadata_bytes<'a>(
     for (idx, (btype, payload)) in blocks.into_iter().enumerate() {
         write_flac_block(&mut out, btype, idx + 1 == total_blocks, &payload);
     }
-    out.extend_from_slice(&data[parsed.frames_offset..]);
+    Ok((out, parsed.frames_offset))
+}
+
+/// Losslessly rewrite Vorbis Comments and `PICTURE` metadata blocks in native `.flac` bytes,
+/// preserving `STREAMINFO`, `SEEKTABLE`, `CUESHEET`, and raw audio frames byte-for-byte.
+pub fn write_flac_metadata_bytes<'a>(
+    data: &'a [u8],
+    spec: &'a FlacMetadataWriteSpec,
+) -> Result<Vec<u8>, MetadataError> {
+    let (mut out, frames_offset) = build_updated_flac_header_bytes(data, spec)?;
+    out.extend_from_slice(&data[frames_offset..]);
     Ok(out)
 }
 
@@ -2193,26 +2675,55 @@ where
     Ok(())
 }
 
-pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    write_file_atomic_with(path, |writer| writer.write_all(bytes))
-}
-
-/// Losslessly update metadata blocks of a native `.flac` file on disk atomically and return updated `RichAudioMetadata`.
+/// Losslessly update metadata blocks of a native `.flac` file on disk atomically using
+/// streaming frame copy and return updated `RichAudioMetadata`.
 pub fn write_flac_metadata_file(
     path: &Path,
     spec: &FlacMetadataWriteSpec,
 ) -> Result<RichAudioMetadata, MetadataError> {
-    let original = read_file_bounded(path, MAX_AUDIO_FILE_BYTES)
+    use std::io::{Seek as _, SeekFrom, Write as _};
+
+    let mut file = fs::File::open(path)
         .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
-    let updated = write_flac_metadata_bytes(&original, spec)?;
-    write_file_atomic(path, &updated).map_err(|e| {
+    let mut magic = [0u8; 4];
+    let n = read_exact_or_eof(&mut file, &mut magic)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?;
+    if n < 4 || &magic != b"fLaC" {
+        return Err(MetadataError::InvalidFlac(
+            "Not a native FLAC stream (missing fLaC magic)".into(),
+        ));
+    }
+    let header_cap = usize::try_from(MAX_AUDIO_FILE_BYTES).unwrap_or(usize::MAX);
+    let Some(original_headers) = read_stream_flac_headers(&mut file, header_cap)
+        .map_err(|e| MetadataError::Io(format!("failed to read {}: {e}", path.display())))?
+    else {
+        return Err(MetadataError::Io(format!(
+            "failed to read {}: FLAC metadata headers exceed allowed limit",
+            path.display()
+        )));
+    };
+    let (new_header, frames_offset) = build_updated_flac_header_bytes(&original_headers, spec)?;
+
+    let mut copied_frames = 0u64;
+    write_file_atomic_with(path, |writer| {
+        writer.write_all(&new_header)?;
+        file.seek(SeekFrom::Start(frames_offset as u64))?;
+        copied_frames = std::io::copy(&mut file, writer)?;
+        Ok(())
+    })
+    .map_err(|e| {
         MetadataError::Io(format!(
             "failed to atomically write {}: {e}",
             path.display()
         ))
     })?;
-    Ok(read_audio_metadata_bytes(&updated, Some("flac")))
+
+    let final_size = (new_header.len() as u64).saturating_add(copied_frames);
+    Ok(read_audio_metadata_bytes_with_size(
+        &new_header,
+        Some("flac"),
+        final_size,
+    ))
 }
 
 #[cfg(test)]
@@ -2503,17 +3014,20 @@ mod round_trip_tests {
         }
 
         // MPEG-1 Layer I, br_idx=4 -> 128 kbps, 44100 Hz, 384 samples/frame * 100 frames
-        let l1 = parse_mpeg_audio_only(&make_mpeg_xing(3, 3, 4, 0, 100), 0).unwrap();
+        let l1_buf = make_mpeg_xing(3, 3, 4, 0, 100);
+        let l1 = parse_mpeg_audio_only_with_size(&l1_buf, 0, l1_buf.len() as u64).unwrap();
         assert_eq!(l1.bitrate_kbps, Some(128));
         assert_eq!(l1.duration_ms, Some((100 * 384 * 1000) / 44_100));
 
         // MPEG-1 Layer II, br_idx=9 -> 160 kbps, 44100 Hz, 1152 samples/frame * 100 frames
-        let l2 = parse_mpeg_audio_only(&make_mpeg_xing(3, 2, 9, 0, 100), 0).unwrap();
+        let l2_buf = make_mpeg_xing(3, 2, 9, 0, 100);
+        let l2 = parse_mpeg_audio_only_with_size(&l2_buf, 0, l2_buf.len() as u64).unwrap();
         assert_eq!(l2.bitrate_kbps, Some(160));
         assert_eq!(l2.duration_ms, Some((100 * 1152 * 1000) / 44_100));
 
         // MPEG-2 Layer III, br_idx=8 -> 64 kbps, 22050 Hz, 576 samples/frame * 100 frames
-        let m2l3 = parse_mpeg_audio_only(&make_mpeg_xing(2, 1, 8, 0, 100), 0).unwrap();
+        let m2l3_buf = make_mpeg_xing(2, 1, 8, 0, 100);
+        let m2l3 = parse_mpeg_audio_only_with_size(&m2l3_buf, 0, m2l3_buf.len() as u64).unwrap();
         assert_eq!(m2l3.bitrate_kbps, Some(64));
         assert_eq!(m2l3.duration_ms, Some((100 * 576 * 1000) / 22_050));
     }
@@ -2646,5 +3160,211 @@ mod round_trip_tests {
         assert_eq!(mp4_cover.mime, "image/png");
         assert_eq!(mp4_cover.width, Some(400));
         assert_eq!(mp4_cover.height, Some(300));
+    }
+
+    #[test]
+    fn streaming_file_metadata_artwork_and_flac_write_match_in_memory_parity() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "at_core_stream_tags_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base_dir).unwrap();
+
+        let png = minimal_png_bytes(512, 512);
+
+        // 1. Native FLAC with artwork, tags, lyrics, and streaming rewrite
+        let pcm: Vec<i16> = (0..2048).map(|i| ((i * 53) % 12_000) as i16).collect();
+        let raw_flac = test_helpers::build_native_flac_from_i16(&pcm, 48_000, 256);
+        let flac_spec = FlacMetadataWriteSpec {
+            title: Some("Streamed FLAC".into()),
+            artist: Some("ArchiveTune".into()),
+            album: Some("Seek Suite".into()),
+            genre: Some("Ambient".into()),
+            track_number: Some(4),
+            year: Some(2026),
+            isrc: Some("USAT12600099".into()),
+            synced_lyrics: Some("[00:01.00]Hello stream".into()),
+            cover_art_bytes: Some(png.clone()),
+            cover_art_mime: Some("image/png".into()),
+            ..FlacMetadataWriteSpec::default()
+        };
+        let flac_path = base_dir.join("track.flac");
+        fs::write(&flac_path, &raw_flac).unwrap();
+        let written_meta = write_flac_metadata_file(&flac_path, &flac_spec).unwrap();
+        let on_disk_flac = fs::read(&flac_path).unwrap();
+        assert_eq!(written_meta, read_audio_metadata_bytes(&on_disk_flac, Some("flac")));
+        assert_eq!(
+            read_audio_metadata_file(&flac_path).unwrap(),
+            read_audio_metadata_bytes(&on_disk_flac, Some("flac"))
+        );
+        assert_eq!(
+            read_artwork_file(&flac_path).unwrap(),
+            extract_cover_art(&on_disk_flac)
+        );
+        let integrity = verify_flac_integrity_bytes(&on_disk_flac);
+        assert!(integrity.valid, "{:?}", integrity.error_message);
+        assert_eq!(integrity.decoded_total_samples, 2048);
+
+        // 2. WAV with large PCM data chunk + trailing LIST/INFO chunk after data
+        let mut wav = Vec::new();
+        let data_len = 256 * 1024usize;
+        let info_title = b"INAM\x0e\x00\x00\x00Trailing Title";
+        let list_payload_len = 4 + info_title.len();
+        let riff_size = (4 + 8 + 16 + 8 + data_len + 8 + list_payload_len) as u32;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data_len as u32).to_le_bytes());
+        wav.resize(wav.len() + data_len, 0x11);
+        wav.extend_from_slice(b"LIST");
+        wav.extend_from_slice(&(list_payload_len as u32).to_le_bytes());
+        wav.extend_from_slice(b"INFO");
+        wav.extend_from_slice(info_title);
+        let wav_path = base_dir.join("trailing.wav");
+        fs::write(&wav_path, &wav).unwrap();
+        assert_eq!(
+            read_audio_metadata_file(&wav_path).unwrap(),
+            read_audio_metadata_bytes(&wav, Some("wav"))
+        );
+        assert_eq!(read_artwork_file(&wav_path).unwrap(), None);
+
+        // 3. MP3 with ID3v2.3 APIC + CBR frames > 128 KiB (verifies exact CBR duration & size)
+        let mut apic_body = vec![0x00];
+        apic_body.extend_from_slice(b"image/png\0");
+        apic_body.push(0x03);
+        apic_body.push(0x00);
+        apic_body.extend_from_slice(&png);
+        let mut apic_frame = Vec::new();
+        apic_frame.extend_from_slice(b"APIC");
+        apic_frame.extend_from_slice(&(apic_body.len() as u32).to_be_bytes());
+        apic_frame.extend_from_slice(&[0, 0]);
+        apic_frame.extend_from_slice(&apic_body);
+        let tag_sz = apic_frame.len() as u32;
+        let syncsafe = [
+            ((tag_sz >> 21) & 0x7F) as u8,
+            ((tag_sz >> 14) & 0x7F) as u8,
+            ((tag_sz >> 7) & 0x7F) as u8,
+            (tag_sz & 0x7F) as u8,
+        ];
+        let mut mp3 = Vec::new();
+        mp3.extend_from_slice(b"ID3");
+        mp3.extend_from_slice(&[3, 0, 0]);
+        mp3.extend_from_slice(&syncsafe);
+        mp3.extend_from_slice(&apic_frame);
+        // MPEG-1 Layer III 128 kbps 44.1 kHz stereo sync header + 200 KiB payload
+        mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        mp3.resize(mp3.len() + 200 * 1024, 0xAA);
+        let mp3_path = base_dir.join("cbr.mp3");
+        fs::write(&mp3_path, &mp3).unwrap();
+        assert_eq!(
+            read_audio_metadata_file(&mp3_path).unwrap(),
+            read_audio_metadata_bytes(&mp3, Some("mp3"))
+        );
+        assert_eq!(
+            read_artwork_file(&mp3_path).unwrap(),
+            extract_cover_art(&mp3)
+        );
+
+        // 4. Ogg Opus > 128 KiB (exercises prefix + 64 KiB tail seek path)
+        fn ogg_page(granule: u64, body: &[u8]) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(b"OggS");
+            p.push(0); // version
+            p.push(0); // header type
+            p.extend_from_slice(&granule.to_le_bytes());
+            p.extend_from_slice(&1u32.to_le_bytes()); // serial
+            p.extend_from_slice(&0u32.to_le_bytes()); // seq
+            p.extend_from_slice(&0u32.to_le_bytes()); // crc
+            let mut rem = body.len();
+            let mut segs = Vec::new();
+            while rem >= 255 {
+                segs.push(255u8);
+                rem -= 255;
+            }
+            segs.push(rem as u8);
+            p.push(segs.len() as u8);
+            p.extend_from_slice(&segs);
+            p.extend_from_slice(body);
+            p
+        }
+        let mut opus_head = b"OpusHead".to_vec();
+        opus_head.push(1); // version
+        opus_head.push(2); // channels
+        opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre_skip
+        opus_head.extend_from_slice(&48_000u32.to_le_bytes());
+        opus_head.extend_from_slice(&0u16.to_le_bytes());
+        opus_head.push(0);
+        let mut opus_tags = b"OpusTags".to_vec();
+        opus_tags.extend_from_slice(&4u32.to_le_bytes());
+        opus_tags.extend_from_slice(b"test");
+        opus_tags.extend_from_slice(&1u32.to_le_bytes());
+        let comment = b"TITLE=Tail Granule Opus";
+        opus_tags.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+        opus_tags.extend_from_slice(comment);
+        let mut ogg = Vec::new();
+        ogg.extend_from_slice(&ogg_page(0, &opus_head));
+        ogg.extend_from_slice(&ogg_page(0, &opus_tags));
+        // Middle audio pages pushing file well past 64 KiB
+        let filler = vec![0x55u8; 4096];
+        for i in 1..=32u64 {
+            ogg.extend_from_slice(&ogg_page(i * 960, &filler));
+        }
+        ogg.extend_from_slice(&ogg_page(48_000 * 120 + 312, &[0x22; 64]));
+        let ogg_path = base_dir.join("stream.opus");
+        fs::write(&ogg_path, &ogg).unwrap();
+        let ogg_meta = read_audio_metadata_file(&ogg_path).unwrap();
+        assert_eq!(ogg_meta, read_audio_metadata_bytes(&ogg, Some("opus")));
+        assert_eq!(ogg_meta.duration_ms, 120_000);
+        assert_eq!(ogg_meta.title.as_deref(), Some("Tail Granule Opus"));
+
+        // 5. MP4/M4A with large mdat BEFORE trailing moov containing covr + metadata
+        fn mp4_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out
+        }
+        let mut covr_data = Vec::new();
+        covr_data.extend_from_slice(&14u32.to_be_bytes());
+        covr_data.extend_from_slice(&0u32.to_be_bytes());
+        covr_data.extend_from_slice(&png);
+        let covr = mp4_box(b"covr", &mp4_box(b"data", &covr_data));
+        let ilst = mp4_box(b"ilst", &covr);
+        let mut meta_payload = vec![0u8; 4];
+        meta_payload.extend_from_slice(&ilst);
+        let udta = mp4_box(b"udta", &mp4_box(b"meta", &meta_payload));
+        let moov = mp4_box(b"moov", &udta);
+        let ftyp = mp4_box(b"ftyp", b"M4A \0\0\0\0isom");
+        let mdat = mp4_box(b"mdat", &vec![0x77u8; 192 * 1024]);
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&ftyp);
+        mp4.extend_from_slice(&mdat);
+        mp4.extend_from_slice(&moov);
+        let mp4_path = base_dir.join("trailing_moov.m4a");
+        fs::write(&mp4_path, &mp4).unwrap();
+        assert_eq!(
+            read_audio_metadata_file(&mp4_path).unwrap(),
+            read_audio_metadata_bytes(&mp4, Some("m4a"))
+        );
+        assert_eq!(
+            read_artwork_file(&mp4_path).unwrap(),
+            extract_cover_art(&mp4)
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }
